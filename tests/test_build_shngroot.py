@@ -161,6 +161,42 @@ class TestBuildShngroot(unittest.TestCase):
             invalid("unpaired vroot table", lambda b: b.__setitem__(
                 slice(table0, table0 + 32), b"Orphan.vroot".ljust(32, b"\x00")))
 
+    def test_os_target_selects_windows_and_partition(self) -> None:
+        mod = load_mod()
+        # Without --os everything is as it was before there was a choice.
+        self.assertEqual(mod.DEFAULT_OS, "macos-27.3-26C5035r")
+        self.assertIs(mod.PINNED_WINDOWS, mod.OS_TARGETS[mod.DEFAULT_OS]["windows"])
+        self.assertEqual([w["name"] for w in mod.PINNED_WINDOWS], ["OS", "SystemOS", "App"])
+        self.assertEqual(mod.PINNED_WINDOWS[0]["image_sha256"], "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70")
+        self.assertEqual(mod.OS_TARGETS[mod.DEFAULT_OS]["partition"], "unixnu")
+
+        target = mod.select_os("ipados-27.0.1-24A446")
+        self.assertEqual([w["name"] for w in mod.PINNED_WINDOWS], ["OS", "SystemOS"])
+        self.assertEqual((mod.TARGET_PROFILE["build"], mod.TARGET_PROFILE["device_class"]), ("24A446", "j820ap"))
+        self.assertEqual(target["partition"], "unixnu_ipados")
+        for t in mod.OS_TARGETS.values():
+            for w in t["windows"]:
+                self.assertEqual(w["blocks"] * 4096, w["image_bytes"], w["name"])
+
+    def test_image_of_the_other_system_is_refused(self) -> None:
+        mod = load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            specs, pins = [], []
+            for name in ("OS", "SystemOS"):
+                data = name.encode().ljust(8, b".") * 1024
+                specs.append({"name": name, "actual_bytes": len(data), "data": data})
+                pins.append({"name": name, "image_bytes": len(data), "blocks": len(data) // 4096, "image_sha256": hashlib.sha256(data).hexdigest(),
+                             "table_sha256": hashlib.sha256(b"".join(hashlib.sha256(data[i:i + 4096]).digest()
+                                                                     for i in range(0, len(data), 4096))).hexdigest()})
+            img = Path(td) / "two-windows.img"
+            mod.build_shngroot_from_streams(specs, lambda w: [w["data"]], img, check_pins=False)
+            mod.OS_TARGETS["ipados-27.0.1-24A446"]["windows"] = pins
+            mod.select_os("ipados-27.0.1-24A446")
+            mod.verify_shngroot(img)
+            mod.select_os(mod.DEFAULT_OS)
+            with self.assertRaisesRegex(mod.BuildError, "unexpected set of OPD2515 root windows"):
+                mod.verify_shngroot(img)
+
     def test_udif_reader_raw_and_compressed_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)

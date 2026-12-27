@@ -22,11 +22,19 @@ extern "C" void sm8845_usbcon_printf(const char *, ...) __printflike(1, 2);
 
 class AppleARMBacklight : public IOService {
     OSDeclareDefaultStructors(AppleARMBacklight)
+#if OPD2515_IPADOS
+    unsigned char platformState[0x370 - sizeof(IOService)];
+#else
     unsigned char platformState[0x368 - sizeof(IOService)];
+#endif
 public:
     virtual void handlePCCUpdate(int, int);
 };
+#if OPD2515_IPADOS
+static_assert(sizeof(AppleARMBacklight) == 0x370, "24A446 backlight layout");
+#else
 static_assert(sizeof(AppleARMBacklight) == 0x368, "26C5035r backlight layout");
+#endif
 
 namespace {
 using namespace opd2515_bl;

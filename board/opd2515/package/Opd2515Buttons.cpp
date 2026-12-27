@@ -192,7 +192,11 @@ struct ButtonState {
 
 static ButtonState gBtn = {
     false, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0,
+#if OPD2515_IPADOS
+    nullptr, nullptr, 0, 0, 0, 1, 0, kPwrHid, 1,    // SpringBoard locks and wakes by itself
+#else
     nullptr, nullptr, 0, 0, 0, 1, 0, kPwrToggle, 1,
+#endif
     0, 0xff, 0, 0, 0, 0, 0, 0,
     opd2515_buttons::kDefaultPowerLongPressMs,
     { 0u, false, false, false, 0ULL }

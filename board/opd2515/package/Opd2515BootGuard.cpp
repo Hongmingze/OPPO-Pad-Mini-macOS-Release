@@ -14,6 +14,8 @@
 //          120s, clamped 30..600s; 0 disables active reboot), triggers clean
 //          sm8845_usbcon_psci_reset() so UniXNU.efi increments fail_count and
 //          automatically falls back to `macos-stable` after max_failures.
+//   - iPadOS (OPD2515_IPADOS) has no WindowServer: there it waits for SpringBoard and backboardd, and the timeout is 0 unless
+//     boot-guard-timeout gives one.
 //   - Exposes serial `bootguard [status|confirm|reset|arm next [fails]]` and
 //     sysctls `kern.opd2515.boot_guard` (RO string) & `kern.opd2515.boot_guard_confirm` (RW).
 
@@ -53,6 +55,11 @@ namespace {
 
 constexpr unsigned int kProcAllProcList = 0x1u;
 constexpr int kProcReturned = 0;
+#if OPD2515_IPADOS
+constexpr bool kIpados = true;
+#else
+constexpr bool kIpados = false;
+#endif
 
 struct BgDriverState {
     bool             started;
@@ -91,23 +98,23 @@ int bgProcIterCb(proc_t p, void *arg) {
 }
 
 __attribute__((noinline))
-int findWindowServerPid() {
+int findDesktopPid() {
     constexpr uint32_t kCap = 1024u;
     int *pids = static_cast<int *>(IOMallocData(sizeof(int) * kCap));
     if (!pids) return 0;
     BgProcList ctx = { pids, 0u, kCap };
     proc_iterate(kProcAllProcList, bgProcIterCb, &ctx, nullptr, nullptr);
     int found = 0;
-    for (uint32_t i = 0u; i < ctx.count; ++i) {
+    uint32_t seen = 0u;
+    for (uint32_t i = 0u; i < ctx.count && !bgDesktopComplete(kIpados, seen); ++i) {
         char name[32] = {};
         proc_name(pids[i], name, sizeof(name));
-        if (strcmp(name, "WindowServer") == 0) {
-            found = pids[i];
-            break;
-        }
+        const uint32_t bit = bgDesktopBit(kIpados, name);
+        if (bit == 1u) found = pids[i];
+        seen |= bit;
     }
     IOFreeData(pids, sizeof(int) * kCap);
-    return found;
+    return bgDesktopComplete(kIpados, seen) ? found : 0;
 }
 
 uint32_t uptimeSeconds() {
@@ -261,7 +268,7 @@ void bgCmdWorker(void *, wait_result_t) {
     const uint32_t arg = __atomic_load_n(&gBg.cmdArg, __ATOMIC_ACQUIRE);
     if (req == kCmdStatus) {
         refreshSdamSnapshot();
-        int pid = findWindowServerPid();
+        int pid = findDesktopPid();
         if (pid > 1) gBg.wsPid = pid;
         formatStatus(gBgCmdStatusBuf, sizeof(gBgCmdStatusBuf));
         sm8845_usbcon_printf("\r\n[boot-guard] %s\r\n", gBgCmdStatusBuf);
@@ -327,6 +334,7 @@ void launchBgCmd(uint32_t req, uint32_t arg) {
 
 // The tablet restarts in a moment: a write that failed is tried again at once.
 void confirmNow(const char *why) {
+    if (!bgConfirmsByItself(kIpados)) return;
     for (unsigned turn = 0; turn < 3u && doConfirmHealthy(why) != 0; ++turn) IOSleep(10);
 }
 
@@ -349,7 +357,7 @@ void bgMonitorThread(void *, wait_result_t) {
         // Allow early boot & launchd to settle before first SPMI/proc poll.
         IOSleep(8000);
 
-        uint32_t timeoutSec = kBgDefaultTimeoutS;
+        uint32_t timeoutSec = kIpados ? kBgIpadosTimeoutS : kBgDefaultTimeoutS;
         (void)PE_parse_boot_argn("boot-guard-timeout", &timeoutSec, sizeof(timeoutSec));
 
         uint32_t arDeadline = 0u;
@@ -372,8 +380,8 @@ void bgMonitorThread(void *, wait_result_t) {
             BgRecord rec = {};
             (void)bgUnpack(gBg.lastRaw, &rec);
             sm8845_usbcon_printf(
-                "\r\n[boot-guard] ARMED: slot=%s fails=%u timeout=%us (waiting for WindowServer...)\r\n",
-                slotName(rec.slot), rec.failCount, gBg.wdog.timeoutSec);
+                "\r\n[boot-guard] ARMED: slot=%s fails=%u timeout=%us (waiting for %s...)\r\n",
+                slotName(rec.slot), rec.failCount, gBg.wdog.timeoutSec, bgDesktopName(kIpados));
             if (!IOService::getPMRootDomain() || !registerPrioritySleepWakeInterest(bgLeaving, nullptr, nullptr)) {
                 sm8845_usbcon_printf("\r\n[boot-guard] no message about a restart: a restart in the first %us counts as a failed start\r\n",
                                      kBgSettleUptimeS);
@@ -387,23 +395,24 @@ void bgMonitorThread(void *, wait_result_t) {
     for (;;) {
         const uint32_t up = uptimeSeconds();
         if (!wdogDone) {
-            const int pid = findWindowServerPid();
+            const int pid = findDesktopPid();
             if (pid > 1) gBg.wsPid = pid;
 
             const BgWatchdogAction act = bgWatchdogStep(gBg.wdog, pid > 1, up);
             if (act == kBgWdogConfirm) {
                 // One failed write would count this good start as a failed one, and two of those switch to the stable system.
-                for (unsigned turn = 0; turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
+                for (unsigned turn = 0; bgConfirmsByItself(kIpados) && turn < 5u && doConfirmHealthy("WindowServer-alive") != 0; ++turn) {
                     gBg.wdog.confirmed = false;
                     IOSleep(2000);
                 }
+                if (!bgConfirmsByItself(kIpados)) gBg.wdog.confirmed = false;     // nothing was written, and the status says so
                 wdogDone = true;
             } else if (act == kBgWdogDone) {
                 wdogDone = true;
             } else if (act == kBgWdogReboot) {
                 sm8845_usbcon_printf(
-                    "\r\n[boot-guard] WATCHDOG TIMEOUT (%us >= %us) before WindowServer healthy (raw=0x%08x) -> PSCI reset!\r\n",
-                    up, gBg.wdog.timeoutSec, gBg.lastRaw);
+                    "\r\n[boot-guard] WATCHDOG TIMEOUT (%us >= %us) before %s healthy (raw=0x%08x) -> PSCI reset!\r\n",
+                    up, gBg.wdog.timeoutSec, bgDesktopName(kIpados), gBg.lastRaw);
                 IOSleep(150);
                 sm8845_usbcon_psci_reset();
                 break;

@@ -52,6 +52,7 @@ FBSNAP_HOST_TEST_CPP = ROOT / "tests/fbsnap_host_test.cpp"
 POWER_HOST_TEST_CPP = ROOT / "tests/power_host_test.cpp"
 VIDEO_HOST_TEST_CPP = ROOT / "tests/video_host_test.cpp"
 TOUCH_HOST_TEST_CPP = ROOT / "tests/touch_host_test.cpp"
+IPADOS_TOUCH_HOST_TEST_CPP = ROOT / "tests/ipados_touch_host_test.cpp"
 TOUCH_EVAL_BENCH_CPP = ROOT / "tests/touch_eval_bench.cpp"
 KBD_HOST_TEST_CPP = ROOT / "tests/kbd_host_test.cpp"
 UNLOCK_HOST_TEST_CPP = ROOT / "tests/unlock_host_test.cpp"
@@ -864,6 +865,7 @@ def gate_c_host_unit_test(
         ("power_host_test", POWER_HOST_TEST_CPP),
         ("video_host_test", VIDEO_HOST_TEST_CPP),
         ("touch_host_test", TOUCH_HOST_TEST_CPP),
+        ("ipados_touch_host_test", IPADOS_TOUCH_HOST_TEST_CPP),
         ("touch_eval_bench", TOUCH_EVAL_BENCH_CPP),
         ("kbd_host_test", KBD_HOST_TEST_CPP),
         ("unlock_host_test", UNLOCK_HOST_TEST_CPP),
@@ -1668,6 +1670,15 @@ def gate_c_host_unit_test(
             "board/opd2515/board.toml", "board/opd2515/configs/unixnu.toml.template",
         ]),
         ("test_wifi_body_limits", "tests/test_wifi_body_limits.py", ["board/opd2515/package/Opd2515Wifi.cpp"]),
+        ("test_ipados_config", "tests/test_ipados_config.py", [
+            "board/opd2515/board.toml", "board/opd2515/configs/opd2515_ipados27_defconfig",
+            "board/opd2515/patches/xnu/series", "board/opd2515/patches/xnu/series-ipados",
+            "board/opd2515/scripts/prelink-24A446.py", "board/opd2515/scripts/prelink-24A446-symbols.json",
+            "scripts/build_shngroot.py", "scripts/build_ipados.sh", "scripts/build_ipados_data_seed.py",
+        ]),
+        ("test_ipados_mvp_gate", "tests/test_ipados_mvp_gate.py", [
+            "scripts/ipados_mvp_gate.py", "scripts/verify_and_boot_ipados_mvp.sh", "scripts/build_shngroot.py",
+        ]),
         ("test_companion_freshness", "tests/test_companion_freshness.py", [
             "scripts/companion_freshness.py",
             "scripts/package_companions.sh",

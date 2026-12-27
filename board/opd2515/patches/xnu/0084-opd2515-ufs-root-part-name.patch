@@ -1,0 +1,132 @@
+# The partition whose Data window may be written has a name that can be chosen, and iPadOS cannot choose the one of macOS.
+#
+# The driver looked for the GPT name "unixnu" only, while the reading side (Opd2515RootWindows.cpp) already followed opd2515-root-part. A system
+# started from another partition would have read its root there and written its Data into the partition of macOS.
+# Both sides now use the same name. macOS: "unixnu" as before, or opd2515-root-part, but not "unixnu_ipados". iPadOS: "unixnu_ipados", or
+# opd2515-root-part, but not "unixnu"; the partition of the other system is refused and the console says so. For iPadOS a Data window that touches that partition is refused as well, and so is a write lease for
+# unixnu_esp, which holds the start files of macOS.
+diff --git a/bsd/dev/opd2515_ufs_queue.h b/bsd/dev/opd2515_ufs_queue.h
+index d76dff8..d562df0 100644
+--- a/bsd/dev/opd2515_ufs_queue.h
++++ b/bsd/dev/opd2515_ufs_queue.h
+@@ -424,6 +424,33 @@ static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bo
+     return answered || (read && turn == 0u);
+ }
+ 
++/* The partition of LUN 0 that holds this system: root images at its start, the Data window from 20 GiB on. macOS and iPadOS have one each.
++   opd2515-root-part=<name> chooses another one. */
++#define OPD_UFS_PART_MACOS   "unixnu"
++#define OPD_UFS_PART_IPADOS  "unixnu_ipados"
++#define OPD_UFS_PART_MAX     37u                            /* 36 characters of a GPT entry, and the end */
++
++static inline const char *opd_ufs_root_part_default(bool macos) {
++    return macos ? OPD_UFS_PART_MACOS : OPD_UFS_PART_IPADOS;
++}
++
++static inline bool opd_ufs_name_is(const char *a, const char *b) {
++    if (!a || !b) return false;
++    while (*a && *a == *b) { ++a; ++b; }
++    return *a == *b;
++}
++
++/* Whether a system may use this partition at all: neither ever gets the one of the other, whatever the boot arguments say. */
++static inline bool opd_ufs_root_part_allowed(bool macos, const char *name) {
++    if (!name || !*name) return false;
++    return !opd_ufs_name_is(name, opd_ufs_root_part_default(!macos));
++}
++
++/* first..last and other_first..other_last, both ends included. */
++static inline bool opd_ufs_ranges_overlap(uint64_t first, uint64_t last, uint64_t other_first, uint64_t other_last) {
++    return first <= other_last && other_first <= last;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+index eb5a749..304d757 100644
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -162,6 +162,15 @@ static uint32_t g_gpt_ent_crc;
+ static uint64_t g_gpt_entries_lba;
+ static uint32_t g_gpt_num_entries;
+ static uint32_t g_gpt_entry_blocks;
++#if XNU_TARGET_OS_OSX
++#define UFS_FOR_MACOS true
++#else
++#define UFS_FOR_MACOS false
++#endif
++static char g_root_part[OPD_UFS_PART_MAX];   /* partition of this system: unixnu, or unixnu_ipados for iPadOS (opd2515-root-part) */
++static bool g_macos_part_found;              /* iPadOS only: where the partition of macOS is; no write window may touch it */
++static uint64_t g_macos_part_first;
++static uint64_t g_macos_part_last;
+ static bool g_unixnu_found;
+ static uint64_t g_unixnu_first;
+ static uint64_t g_unixnu_last;
+@@ -1992,6 +2001,15 @@ dump_lun0_gpt(uint64_t lun0_blocks)
+ 	g_gpt_num_entries = num_entries;
+ 	g_gpt_entry_blocks = entry_blocks;
+ 	ufs_log("LUN0 GPT OK (hdr CRC %#x, entries CRC %#x, slots=%u):\n", hdr_crc, ent_crc, num_entries);
++	if (!PE_parse_boot_argn("opd2515-root-part", g_root_part, sizeof(g_root_part)) || g_root_part[0] == '\0') {
++		strlcpy(g_root_part, opd_ufs_root_part_default(UFS_FOR_MACOS), sizeof(g_root_part));
++	}
++	const bool part_allowed = opd_ufs_root_part_allowed(UFS_FOR_MACOS, g_root_part);
++	if (!part_allowed) {
++		ufs_log("REFUSED: '%s' belongs to the other system; no window for writing in it\n", g_root_part);
++		sm8845_usbcon_printf("[ufs] REFUSED: '%s' belongs to the other system; no window for writing (use opd2515-root-part=%s)\r\n",
++		    g_root_part, opd_ufs_root_part_default(UFS_FOR_MACOS));
++	}
+ 	bool esp_cand_found = false;
+ 	bool esp_cand_dup = false;
+ 	uint64_t esp_cand_first = 0;
+@@ -2009,7 +2027,12 @@ dump_lun0_gpt(uint64_t lun0_blocks)
+ 			name[k] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+ 		}
+ 		name[k] = '\0';
+-		if (strcmp(name, "unixnu") == 0 && first <= last && last < lun0_blocks) {
++		if (!UFS_FOR_MACOS && opd_ufs_name_is(name, OPD_UFS_PART_MACOS)) {
++			g_macos_part_found = true;
++			g_macos_part_first = first;
++			g_macos_part_last = last;
++		}
++		if (part_allowed && opd_ufs_name_is(name, g_root_part) && first <= last && last < lun0_blocks) {
+ 			g_unixnu_found = true;
+ 			g_unixnu_first = first;
+ 			g_unixnu_last = last;
+@@ -2312,10 +2335,11 @@ sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw)
+ 	    first_lba < g_unixnu_first + kRootGuard ||
+ 	    g_unixnu_last + 1ULL < kTailGuard ||
+ 	    first_lba + blocks > g_unixnu_last + 1ULL - kTailGuard ||
++	    (g_macos_part_found && opd_ufs_ranges_overlap(first_lba, first_lba + blocks - 1ULL, g_macos_part_first, g_macos_part_last)) ||
+ 	    (g_esp_win_set && !(first_lba + blocks <= g_esp_win_first || first_lba >= g_esp_win_last))) {
+ 		lck_mtx_unlock(&ufs_mtx);
+-		ufs_log("data window REFUSED: req=%llu..%llu unixnu=%llu..%llu set=%d\n",
+-		    first_lba, first_lba + blocks, g_unixnu_first, g_unixnu_last, g_data_win_set ? 1 : 0);
++		ufs_log("data window REFUSED: req=%llu..%llu %s=%llu..%llu set=%d\n",
++		    first_lba, first_lba + blocks, g_root_part, g_unixnu_first, g_unixnu_last, g_data_win_set ? 1 : 0);
+ 		return -1;
+ 	}
+ 	g_data_win_first = first_lba;
+@@ -2323,9 +2347,9 @@ sm8845_ufs_set_data_window(uint64_t first_lba, uint64_t blocks, int rw)
+ 	g_data_win_rw = allow_rw;
+ 	g_data_win_set = true;
+ 	lck_mtx_unlock(&ufs_mtx);
+-	ufs_log("data window LOCKED: LBA %llu..%llu (%llu blocks / %llu MiB) mode=%s (unixnu %llu..%llu)\n",
++	ufs_log("data window LOCKED: LBA %llu..%llu (%llu blocks / %llu MiB) mode=%s (%s %llu..%llu)\n",
+ 	    g_data_win_first, g_data_win_last - 1ULL, blocks, (blocks * BLOCK_SIZE) >> 20,
+-	    allow_rw ? "RW-WHITELISTED" : "RO-PROBE", g_unixnu_first, g_unixnu_last);
++	    allow_rw ? "RW-WHITELISTED" : "RO-PROBE", g_root_part, g_unixnu_first, g_unixnu_last);
+ 	return 0;
+ }
+ 
+@@ -2496,6 +2520,10 @@ sm8845_ufs_esp_set_lease(uint32_t seconds)
+ 	if (seconds > OPD_UFS_ESP_MAX_LEASE_S) {
+ 		return -2;
+ 	}
++	if (!UFS_FOR_MACOS && seconds != 0u) {
++		ufs_log("ESP RW lease REFUSED: unixnu_esp holds the start files of macOS\n");
++		return -1;
++	}
+ 	if (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) == 0u || g_dead || !g_esp_win_set) {
+ 		return -1;
+ 	}

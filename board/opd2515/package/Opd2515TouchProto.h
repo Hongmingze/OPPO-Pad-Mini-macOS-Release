@@ -9,12 +9,20 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef OPD2515_IPADOS
+#define OPD2515_IPADOS 0    // set to 1 by build-opd2515-drivers.py for the iPadOS kernel
+#endif
+
 namespace opd2515_touch {
 
 constexpr uint8_t  kTouchReportId   = 0x01u;
+#if OPD2515_IPADOS
+constexpr uint8_t  kMaxContacts     = 10u; // iPadOS has five-finger gestures and two-hand input
+#else
 constexpr uint8_t  kMaxContacts     = 5u;
+#endif
 constexpr uint32_t kTouchSlotBytes  = 8u; // [flags, id, x_lo, x_hi, y_lo, y_hi, width, height]
-constexpr uint32_t kTouchReportLen  = 1u + kMaxContacts * kTouchSlotBytes + 2u + 1u; // 44 bytes
+constexpr uint32_t kTouchReportLen  = 1u + kMaxContacts * kTouchSlotBytes + 2u + 1u; // 44 bytes (iPadOS: 84)
 
 constexpr int32_t  kPanelMaxX       = 1679;
 constexpr int32_t  kPanelMaxY       = 2519;

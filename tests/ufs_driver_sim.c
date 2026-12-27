@@ -104,7 +104,9 @@ static int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thr
 }
 
 static struct { const char *name; uint32_t value; } g_args[8] = { { "ufsprobe", 1u }, { "data-persist", 2u } };
+static const char *g_part = "unixnu", *g_root_arg; static bool g_refused, g_macos_around;      // name of the partition, opd2515-root-part, whether the driver must refuse the window
 static bool PE_parse_boot_argn(const char *name, void *out, size_t n) {
+    if (!strcmp(name, "opd2515-root-part")) { if (!g_root_arg) return false; snprintf(out, n, "%s", g_root_arg); return true; }
     for (unsigned i = 0; i < 8u && g_args[i].name; ++i) if (!strcmp(g_args[i].name, name)) { memcpy(out, &g_args[i].value, n); return true; }
     return false;
 }
@@ -377,12 +379,13 @@ static void sim_start(void) {
     for (unsigned i = 0; i < sizeof set / sizeof set[0]; ++i) c_attr[set[i]] = 3u + i;
     c_attr[0x1568] = c_no_gear ? 0u : 4u; c_attr[0x1583] = 4u; c_attr[0x15d4] = 1u; c_attr[0x1571] = 0x11u; memcpy(c_boot_attr, c_attr, sizeof c_attr);
     uint8_t *h = c_head[1], *e = c_head[2]; memcpy(h, "EFI PART", 8); h[12] = 92; h[72] = 2; h[80] = 4; h[84] = 128;
-    put64(e + 32, 300000u); put64(e + 40, 300000u + (24ull << 30) / 4096u); for (int i = 0; i < 6; ++i) e[56 + 2 * i] = (uint8_t)"unixnu"[i]; e[0] = 1;
+    put64(e + 32, 300000u); put64(e + 40, 300000u + (24ull << 30) / 4096u); for (size_t i = 0; i < strlen(g_part); ++i) e[56 + 2 * i] = (uint8_t)g_part[i]; e[0] = 1;
+    if (g_macos_around) { uint8_t *m = e + 128; m[0] = 1; put64(m + 32, WIN_FIRST + 100u); put64(m + 40, WIN_FIRST + 200u); for (int i = 0; i < 6; ++i) m[56 + 2 * i] = (uint8_t)"unixnu"[i]; }
     const uint32_t ec = crc32_le(e, 512); memcpy(h + 88, &ec, 4); const uint32_t hc = crc32_le(h, 92); memcpy(h + 16, &hc, 4);
     pthread_t t; pthread_create(&t, NULL, c_run, NULL);
     sm8845_ufs_init(); uint64_t blocks = 0; uint32_t size = 0;
     CHECK(sm8845_ufs_wait_ready(60000, &blocks, &size) == 0 && size == 4096u, "the driver does not start"); sm8845_ufs_enable_irq(1);
-    CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) == 0, "window"); real_sleep(30000000);
+    CHECK(sm8845_ufs_set_data_window(WIN_FIRST, DISK_BLOCKS, 1) == (g_refused ? -1 : 0), "window of '%s'", g_part); real_sleep(30000000);
 }
 
 // ---- what the disk is used for
@@ -481,6 +484,10 @@ static void s_busy(void) {      // the device takes nothing for five seconds, th
 static void write_and_look(uint32_t seed) {     // straight from the disk of the simulation: what the controller took, not what the caches hold
     static uint8_t *p, *q; if (!p) { p = buffer(0); q = buffer(0); } for (uint32_t i = 0; i < 100u * 4096u; ++i) p[i] = (uint8_t)(rnd(&seed) + i); memset(q, 0, 409600u);
     CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 100u, p, 0) == 0 && !memcmp(c_disk, p, 409600u), "old data on the disk"); CHECK(sm8845_ufs_read_blocks(WIN_FIRST, 100u, q) == 0 && !memcmp(p, q, 409600u), "old data read");
+}
+static void s_window(void) {    // the partition that may be written: the one of this system, by its name; a refused window means that not one block is written
+    uint8_t *p = buffer(6); if (!g_refused) { write_and_look(6u); return; }
+    CHECK(sm8845_ufs_write_blocks(WIN_FIRST, 1u, p, 0) != 0 && sm8845_ufs_write_blocks(300000u, 1u, p, 0) != 0 && !c_cached, "a write without a window");
 }
 static void s_slow_start(void) { f_busy_after = 1500000000ull; CHECK(ask_reset() >= 0, "a device that is busy for a while after a reset"); write_and_look(1u); }
 static void s_real_errors(void) {       // what stays an error is reported as one, by a read and a write of several commands too, and by SYNCHRONIZE CACHE
@@ -631,17 +638,18 @@ static const struct { const char *name; void (*fn)(void); int want; } g_all[] = 
     { "keeps", s_keeps, 0 }, { "busy", s_busy, 0 }, { "slow_start", s_slow_start, 0 }, { "real_errors", s_real_errors, 0 }, { "waits_for_all", s_waits_for_all, 0 }, { "fua", s_fua, 0 }, { "one_reset", s_one_reset, 0 },
     { "silent_many", s_silent_many, 0 }, { "silent_pages", s_silent_pages, 0 }, { "silent_more", s_silent_more, 0 }, { "silent_write", s_silent_write, 0 }, { "no_clear", s_no_clear, 42 }, { "few_slots", s_few_slots, 0 },
     { "no_stop_many", s_no_stop_many, 42 }, { "preconditions", s_preconditions, 0 }, { "proof_reset", s_proof_reset, 0 }, { "switch_load", s_switch_load, 0 },
-    { "boost", s_boost, 0 }, { "plain", s_plain, 0 }, { "sync", s_sync, 0 }, { "errors", s_errors, 0 }, { "silent", s_silent, 0 }, { "silent_sync", s_silent_sync, 0 }, { "resets", s_resets, 0 },
+    { "window", s_window, 0 }, { "boost", s_boost, 0 }, { "plain", s_plain, 0 }, { "sync", s_sync, 0 }, { "errors", s_errors, 0 }, { "silent", s_silent, 0 }, { "silent_sync", s_silent_sync, 0 }, { "resets", s_resets, 0 },
     { "no_link", s_no_link, 0 }, { "old_ways", s_old_ways, 0 }, { "parallel", s_parallel, 0 }, { "parallel_write", s_parallel_write, 0 }, { "no_stop", s_no_stop, 42 },
     { "bystander", s_bystander, 0 }, { "coherent", s_coherent, 0 }, { "switches", s_switches, 0 }, { "booster", s_booster, 0 }, { "pages", s_pages, 0 }, { "errors_pages", s_errors_pages, 0 }, { "resets_pages", s_resets_pages, 0 } };
 
-// scenario [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5 | forgets-1 ... forgets-8] [switch=value | boot-arg=value ...]
+// scenario [part:name in the partition table] [root:value of opd2515-root-part] [refused] [macos-around] [plain-controller | half-controller | data-controller | one-slot | unknown-link | stream-2 | stream-3 | stream-5 | forgets-1 ... forgets-8] [switch=value | boot-arg=value ...]
 int main(int argc, char **argv) {
     unsigned args = 2; void (*fn)(void) = NULL; int want = 0;
     for (unsigned i = 0; i < sizeof g_all / sizeof g_all[0] && argc > 1; ++i) if (!strcmp(argv[1], g_all[i].name)) { fn = g_all[i].fn; want = g_all[i].want; }
     if (!fn) return 2;
     g_loud = getenv("UFS_SIM_LOG") != NULL;
-    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
+    for (int i = 2; i < argc; ++i) { char *v = strchr(argv[i], '='); if (!v) { if (!strncmp(argv[i], "part:", 5)) { g_part = argv[i] + 5; continue; } if (!strncmp(argv[i], "root:", 5)) { g_root_arg = argv[i] + 5; continue; }
+        if (!strcmp(argv[i], "refused")) { g_refused = true; continue; } if (!strcmp(argv[i], "macos-around")) { g_macos_around = true; continue; } if (!strcmp(argv[i], "half-controller")) c_half = true; else if (!strcmp(argv[i], "data-controller")) c_half_data = true; else if (!strcmp(argv[i], "one-slot")) c_one_slot = true; else if (!strcmp(argv[i], "unknown-link")) c_no_gear = true; else if (!strncmp(argv[i], "stream-", 7)) t_wrong = atoi(argv[i] + 7);
 #ifdef HAVE_SLEEP
         else if (!strncmp(argv[i], "forgets-", 8)) g_lost = atoi(argv[i] + 8);
 #endif

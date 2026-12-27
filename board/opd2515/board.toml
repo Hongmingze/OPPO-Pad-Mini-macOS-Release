@@ -377,3 +377,129 @@ unixnu = "../../work/UniXNU"
 
 [package.defconfig]
 "macos-27.3-26C5035r" = "opd2515_macos_defconfig"
+"ipados-27.0.1-24A446" = "opd2515_ipados27_defconfig"
+
+# iPadOS 27.0.1 (24A446), first stages: start to the Home Screen, picture drawn by the CPU, touch and buttons. Selected with
+# `./unixnu --os ipados-27.0.1-24A446 ...`; a build for macOS does not see this table. A list here replaces the list above.
+# Same kernel source (xnu-12377.121.6) and hardware drivers. GPU, Wi-Fi, Bluetooth, video, audio, camera and sleep are not in the image, so no
+# firmware of the tablet is needed to build it.
+[os_overrides."ipados-27.0.1-24A446"]
+remove = [
+  # The fixed 6 GiB window at 0x9_8000_0000 instead of the one that grows around the reserved memory.
+  "payload.adt.owned_memory_excluded_ranges",
+  "payload.adt.owned_memory_outside_ranges",
+  "payload.adt.owned_memory_outside_reserved",
+  # Data is a disk in memory: /chosen/ephemeral-storage has to be there.
+  "payload.adt.persistent_data",
+  # Names and screen shape that macOS programs show.
+  "adt.product.string.product-name",
+  "adt.product.string.product-description",
+  "adt.product.string.product-soc-name",
+  "adt.product.u32.artwork-device-subtype",
+  "adt.product.u32.partially-occluded-display",
+  "adt.product.u32.has-round-cornered-mac-display",
+  "adt.product.u32.builtin-battery",
+  "adt.root.string.model-number",
+]
+
+[os_overrides."ipados-27.0.1-24A446".kernel]
+defconfig = "opd2515_ipados27_defconfig"
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "build-libpthread-kernel.py",
+  "build-opd2515-drivers.py",
+  # Apple's 24A446 kernel has no symbols: its calls are matched against a RELEASE build of the same source.
+  "build-fileset-release-reference.py --tree . --lto",
+]
+config_fragments = [
+  "arch:configs/common.config",
+  "soc:configs/sm8845.config",
+  "os:configs/ipados.config",
+]
+patch_series = [
+  "arch:patches/xnu/series",
+  "soc:patches/xnu/series",
+  "os:patches/xnu/series",
+  "device:patches/xnu/series-ipados",
+]
+
+[os_overrides."ipados-27.0.1-24A446".kernel.prelink]
+# The tool of the kit, plus the function identities of prelink-24A446-symbols.json.
+tool = "scripts/prelink-24A446.py"
+
+[os_overrides."ipados-27.0.1-24A446".payload]
+title = "OPPO Pad Mini (OPD2515) - iPadOS 27.0.1"
+# The places above are in the files of macOS 26C5035r. None is known for 24A446 yet.
+text_fixups = []
+# Stage 4. Stage 2 is the same image with ufsprobe=0 (scripts/build_ipados.sh): the kernel, the screen and the serial console, no disk.
+#   opd2515-root-part  the kernel refuses to write in the partition of macOS (unixnu) whatever is written here
+#   data-persist=0     Data is a disk in memory; nothing is written to the storage of the tablet
+#   dpu-scanout=0      the CPU copies the picture into the framebuffer the firmware left; the display controller is not touched
+#   boot-guard-timeout=0, no opd-dog: no restart by a watchdog while somebody reads the serial console
+kernel_args = [
+  "cpus=8",
+  "smp=1",
+  "armcpu-self-ipi=1",
+  "armcpu-edge=1",
+  "debug=0x14e",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "sched_preemption_disable_debug_mode=0",
+  "interrupt-masked-debug-mode=0",
+  "disable-watchdogd=1",
+  "use_contiguous_hint=0",
+  "acm_fastsim=1",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=0",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-cpu-present=1",
+  "offline-legacy-phase=4",
+  "dpu-scanout=0",
+  "vsync=60",
+  "vsync-fixed=1",
+  "offline-key-events=1",
+  "aks=1",
+  "aks-sls=3",
+  "native-source-storage=1",
+  "opd2515-root-part=unixnu_ipados",
+  "ufsprobe=1",
+  "data-persist=0",
+  "lite=1",
+  "no-lc=1",
+  "usbcon=1",
+  "touchprobe=2",
+  "touchmode=1",
+  "buttons=1",
+  "boot-guard-timeout=0",
+]
+
+[os_overrides."ipados-27.0.1-24A446".payload.adt]
+# iPad17,3 (J820AP); the rest of the identity is in the OS profile.
+chip_id = "8142"
+
+[os_overrides."ipados-27.0.1-24A446".adt.chosen.u32]
+display-scale = 2
+
+[os_overrides."ipados-27.0.1-24A446".adt.product.string]
+model = "J820AP"
+
+[os_overrides."ipados-27.0.1-24A446".adt.product.u32]
+thin-bezel = 1
+
+[os_overrides."ipados-27.0.1-24A446".adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[os_overrides."ipados-27.0.1-24A446".adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
+
+[os_overrides."ipados-27.0.1-24A446".adt.buttons.u32]
+home-button-type = 2

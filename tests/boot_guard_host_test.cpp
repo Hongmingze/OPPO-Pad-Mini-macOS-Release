@@ -234,6 +234,32 @@ void testHilAutoResetWatchdog() {
     assert(dyn.armed && dyn.deadlineSec == UINT32_MAX);
 }
 
+// macOS waits for WindowServer alone, iPadOS for SpringBoard and backboardd, and neither takes the programs of the other for its own.
+void testDesktopPrograms() {
+    assert(bgDesktopBit(false, "WindowServer") == 1u && bgDesktopComplete(false, 1u));
+    assert(bgDesktopBit(false, "SpringBoard") == 0u && bgDesktopBit(false, "backboardd") == 0u);
+    assert(!bgDesktopComplete(false, 0u));
+    assert(bgDesktopBit(true, "WindowServer") == 0u);
+    const uint32_t home = bgDesktopBit(true, "SpringBoard"), back = bgDesktopBit(true, "backboardd");
+    assert(home == 1u && back == 2u);
+    assert(!bgDesktopComplete(true, 0u) && !bgDesktopComplete(true, home) && !bgDesktopComplete(true, back));
+    assert(bgDesktopComplete(true, home | back));
+    static const char *const others[] = { "", "Spring", "SpringBoardX", "backboard", "launchd" };
+    for (const char *other : others) {
+        assert(bgDesktopBit(true, other) == 0u && bgDesktopBit(false, other) == 0u);
+    }
+    assert(bgDesktopBit(true, nullptr) == 0u);
+
+    // Without boot-guard-timeout an armed iPadOS start is never restarted, however long the Home Screen takes.
+    BgWatchdogState wd = {};
+    bgWatchdogInit(wd, bgPack({ kBgSlotNext, true, false, 0u }), kBgIpadosTimeoutS);
+    assert(wd.armed);
+    for (uint32_t up = 0u; up < 7200u; up += 2u) assert(bgWatchdogStep(wd, false, up) == kBgWdogContinue);
+    assert(kBgDefaultTimeoutS == 120u);     // macOS as before
+    // The record belongs to the macOS slots: iPadOS, started from memory, leaves a pending one as it is.
+    assert(bgConfirmsByItself(false) && !bgConfirmsByItself(true));
+}
+
 } // namespace
 
 int main() {
@@ -242,6 +268,7 @@ int main() {
     testCrashAfterDesktop();
     testWatchdogStateMachine();
     testHilAutoResetWatchdog();
-    std::printf("PASS: boot_guard_host_test (5/5 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, HIL autoreset + ASan/UBSan)\n");
+    testDesktopPrograms();
+    std::printf("PASS: boot_guard_host_test (6/6 suites: cell-guard, crash-loop fallback, crash after the desktop, WS watchdog, HIL autoreset, desktop programs + ASan/UBSan)\n");
     return 0;
 }

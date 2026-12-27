@@ -35,6 +35,7 @@ constexpr uint8_t  kBgChecksumSalt     = 0xa5u;
 constexpr uint8_t  kBgMaxFailCap       = 15u;
 
 constexpr uint32_t kBgDefaultTimeoutS  = 120u;
+constexpr uint32_t kBgIpadosTimeoutS   = 0u;   // iPadOS is brought up over the serial console: no restart unless boot-guard-timeout asks for one
 constexpr uint32_t kBgMinTimeoutS      = 30u;
 constexpr uint32_t kBgMaxTimeoutS      = 600u;
 constexpr uint32_t kBgWsStableTicks    = 3u; // 3 consecutive 2s polls = 6s stable WindowServer
@@ -219,6 +220,35 @@ static inline bool bgComputeConfirmHealthy(uint32_t currentRaw, uint32_t *outNew
     };
     *outNewRaw = bgPack(healthy);
     return true;
+}
+
+// The programs whose presence means "the desktop is there". macOS: WindowServer. iPadOS has none; backboardd owns the display and the touch
+// screen, SpringBoard the Home Screen, and both have to run. Bit 0 is the program that is reported.
+static inline uint32_t bgDesktopBit(bool ipados, const char *name) {
+    if (!name) return 0u;
+    const char *const known[2] = { ipados ? "SpringBoard" : "WindowServer", ipados ? "backboardd" : nullptr };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        const char *a = known[i], *b = name;
+        if (!a) continue;
+        while (*a && *a == *b) { ++a; ++b; }
+        if (*a == *b) return 1u << i;
+    }
+    return 0u;
+}
+
+static inline bool bgDesktopComplete(bool ipados, uint32_t seen) {
+    const uint32_t all = ipados ? 3u : 1u;
+    return (seen & all) == all;
+}
+
+// Whether a good start is written into the record without being asked. The record counts the starts of the macOS slots; iPadOS is started from
+// memory and has no slot, so a good start of it says nothing about the macOS slot that may be pending there. The console and sysctl still can.
+static inline bool bgConfirmsByItself(bool ipados) {
+    return !ipados;
+}
+
+static inline const char *bgDesktopName(bool ipados) {
+    return ipados ? "SpringBoard" : "WindowServer";
 }
 
 // Kernel-side pre-WindowServer watchdog evaluation.

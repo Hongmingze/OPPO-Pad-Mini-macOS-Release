@@ -2,7 +2,8 @@
 """Deterministic SHNGROOT v2 Root Image Builder & Verifier for OPPO Pad Mini (OPD2515).
 
 Builds the 16.395 GiB read-only macOS 27.3 (26C5035r / Mac17,11) SHNGROOT v2 image
-directly from Apple's official Restore IPSW (local file or remote HTTPS URL via
+(default), or with `--os ipados-27.0.1-24A446` the 14.673 GiB iPadOS 27.0.1 (24A446 /
+iPad17,3) image with the two windows OS + SystemOS, directly from Apple's official Restore IPSW (local file or remote HTTPS URL via
 HTTP Range requests, never downloading unrelated IPSW members) and verifies EVERY
 image SHA-256 and per-4KiB `.vroot` hash table SHA-256 against the exact policy
 manifests embedded in `opd2515-macos-27.3-boot.img`.
@@ -50,6 +51,8 @@ MIB = 1 << 20
 BLOCK_4K = 4096
 CHUNK = 8 * MIB
 
+DEFAULT_OS = "macos-27.3-26C5035r"
+
 DEFAULT_IPSW_URL = (
     "https://updates.cdn-apple.com/2026FallSeed/"
     "53df7654-4865-4259-8dae-30177b76f104/"
@@ -57,6 +60,7 @@ DEFAULT_IPSW_URL = (
 )
 
 TARGET_PROFILE = {
+    "os_name": "macOS",
     "product": "Mac17,11",
     "version": "27.3",
     "build": "26C5035r",
@@ -97,6 +101,69 @@ PINNED_WINDOWS = [
         "table_sha256": "8e0bfe4d34f4bda99b8f04fb2dc7af157ebf587631ed093b344023c4a092ec62",
     },
 ]
+
+# iPadOS 27.0.1 (24A446) for iPad17,3 / j820ap. Volume UUIDs and image digests are the [root] pins of
+# UniXNU profiles/os/ipados-27.0.1-24A446/profile.toml. The 16 MiB Cryptex1,AppOS is not a root window.
+IPADOS_PROFILE = {
+    "os_name": "iPadOS",
+    "product": "iPad17,3",
+    "version": "27.0.1",
+    "build": "24A446",
+    "device_class": "j820ap",
+    "chip_id": 0x8142,
+    "board_id": 12,
+}
+
+IPADOS_WINDOWS = [
+    {
+        "name": "OS",
+        "component": "OS",
+        "volume_uuid": "2F8E6EED-68D5-4261-B8A3-12571BAA2DD4",
+        "image_bytes": 9613344768,
+        "blocks": 2347008,
+        "image_sha256": "8a12cdad43f8f0d33dadcf01a800a560222baf40c05f71374c460ba57ba3a739",
+        "table_sha256": "bceb017ee61bccb1367a19e8fd0cb378c77aa7db93c7aa56450b99a6de1e776f",
+    },
+    {
+        "name": "SystemOS",
+        "component": "Cryptex1,SystemOS",
+        "volume_uuid": "F914C62A-AD00-47C6-8281-5746291C339A",
+        "image_bytes": 6016729088,
+        "blocks": 1468928,
+        "image_sha256": "d5b4873d35c85f96eaafaa31c59602b485afe33b5067eff1af67ba31204cdb4a",
+        "table_sha256": "eccdb04b06e2eac64ce279d0326356c068b41c6f700b59df27ed70baa3183156",
+    },
+]
+
+# partition: the GPT partition the finished image belongs in. The two systems never share one.
+OS_TARGETS = {
+    DEFAULT_OS: {
+        "url": DEFAULT_IPSW_URL,
+        "profile": TARGET_PROFILE,
+        "windows": PINNED_WINDOWS,
+        "partition": "unixnu",
+        "next_step": "follow docs/FIRST_TIME_INSTALL.md Step 4 to write this image to /dev/block/by-name/unixnu.",
+    },
+    "ipados-27.0.1-24A446": {
+        "url": (
+            "https://updates.cdn-apple.com/2026FallFCS/"
+            "6074e110-d48d-40c2-b0e8-b611520941a3/"
+            "iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.0.1_24A446_Restore.ipsw"
+        ),
+        "profile": IPADOS_PROFILE,
+        "windows": IPADOS_WINDOWS,
+        "partition": "unixnu_ipados",
+        "next_step": "write this image to /dev/block/by-name/unixnu_ipados, never to unixnu (macOS).",
+    },
+}
+
+
+def select_os(name: str) -> dict:
+    """Make NAME the target of this run: TARGET_PROFILE and PINNED_WINDOWS follow it."""
+    global TARGET_PROFILE, PINNED_WINDOWS
+    target = OS_TARGETS[name]
+    TARGET_PROFILE, PINNED_WINDOWS = target["profile"], target["windows"]
+    return target
 
 
 class BuildError(RuntimeError):
@@ -517,7 +584,7 @@ def find_build_identity(zf: zipfile.ZipFile) -> dict:
     supported = manifest.get("SupportedProductTypes", [])
     if (ver, bld) != (TARGET_PROFILE["version"], TARGET_PROFILE["build"]) or TARGET_PROFILE["product"] not in supported:
         raise BuildError(
-            f"IPSW mismatch: got macOS {ver} ({bld}), expected {TARGET_PROFILE['version']} "
+            f"IPSW mismatch: got {ver} ({bld}), expected {TARGET_PROFILE['os_name']} {TARGET_PROFILE['version']} "
             f"({TARGET_PROFILE['build']}) supporting {TARGET_PROFILE['product']}"
         )
     for item in manifest.get("BuildIdentities", []):
@@ -781,10 +848,10 @@ def verify_shngroot(img_path: Path, check_pins: bool = True) -> dict:
                 if wname not in entries or vname not in entries:
                     raise BuildError(f"{img_path}: missing pinned entry {wname} or {vname}")
                 if entries[wname]["size"] != w["image_bytes"] or entries[wname]["sha256"] != w["image_sha256"]:
-                    raise BuildError(f"{img_path}: {wname} does not match OPD2515 26C5035r pin!")
+                    raise BuildError(f"{img_path}: {wname} does not match OPD2515 {TARGET_PROFILE['build']} pin!")
                 if entries[vname]["size"] != w["blocks"] * 32 or entries[vname]["sha256"] != w["table_sha256"]:
-                    raise BuildError(f"{img_path}: {vname} does not match OPD2515 26C5035r pin!")
-            log("ALL 6 ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!")
+                    raise BuildError(f"{img_path}: {vname} does not match OPD2515 {TARGET_PROFILE['build']} pin!")
+            log(f"ALL {2 * len(PINNED_WINDOWS)} ENTRIES MATCH OPD2515 kernel.macho.vroot PINS 100%!")
 
     return {"version": ver, "count": count, "image_bytes": total_bytes, "entries": entries}
 
@@ -815,14 +882,16 @@ def run_self_test() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Build & verify the 16.395 GiB SHNGROOT v2 macOS 27.3 (26C5035r) root image for OPD2515"
+        description="Build & verify the SHNGROOT v2 root image for OPD2515: macOS 27.3 (26C5035r) or iPadOS 27.0.1 (24A446)"
     )
-    ap.add_argument("--ipsw", default=DEFAULT_IPSW_URL,
-                    help="Local path or HTTPS URL to UniversalMac_27.3_26C5035r_Restore.ipsw (default: Apple CDN)")
-    ap.add_argument("--out", type=Path, default=Path("shngroot-opd2515-26C5035r.img"),
-                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-26C5035r.img)")
-    ap.add_argument("--cache-dir", type=Path, default=Path(".shngroot-cache/26C5035r"),
-                    help="Cache directory for extracted DMG members")
+    ap.add_argument("--os", choices=sorted(OS_TARGETS), default=DEFAULT_OS,
+                    help=f"Target OS (default: {DEFAULT_OS})")
+    ap.add_argument("--ipsw", default=None,
+                    help="Local path or HTTPS URL to the Restore IPSW of the target OS (default: Apple CDN)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="Output SHNGROOT v2 image path (default: ./shngroot-opd2515-<build>.img)")
+    ap.add_argument("--cache-dir", type=Path, default=None,
+                    help="Cache directory for extracted DMG members (default: .shngroot-cache/<build>)")
     ap.add_argument("--jobs", type=int, default=16, help="Parallel HTTP range workers for remote IPSW (1..32, default: 16)")
     ap.add_argument("--check-only", action="store_true", help="Verify host tools & IPSW manifest without downloading/building")
     ap.add_argument("--extract-os-dmg-only", action="store_true",
@@ -834,6 +903,11 @@ def main() -> int:
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing SHNGROOT v2 image against OPD2515 pins")
     ap.add_argument("--self-test", action="store_true", help="Run offline unit test on synthetic data")
     args = ap.parse_args()
+    target = select_os(args.os)
+    build = TARGET_PROFILE["build"]
+    args.ipsw = args.ipsw or target["url"]
+    args.out = args.out or Path(f"shngroot-opd2515-{build}.img")
+    args.cache_dir = args.cache_dir or Path(f".shngroot-cache/{build}")
 
     try:
         if args.self_test:
@@ -853,7 +927,7 @@ def main() -> int:
         try:
             identity = find_build_identity(zf)
             manifest = identity["Manifest"]
-            log(f"IPSW BuildManifest verified: macOS {TARGET_PROFILE['version']} ({TARGET_PROFILE['build']}) "
+            log(f"IPSW BuildManifest verified: {TARGET_PROFILE['os_name']} {TARGET_PROFILE['version']} ({TARGET_PROFILE['build']}) "
                 f"for {TARGET_PROFILE['product']} ({TARGET_PROFILE['device_class']})")
 
             selected_windows = [w for w in PINNED_WINDOWS if w["name"] == "OS"] if args.extract_os_dmg_only else PINNED_WINDOWS
@@ -876,7 +950,7 @@ def main() -> int:
                     require_tool("aea", "macOS /usr/bin/aea is required when --aea-backend=aea")
 
             if args.check_only:
-                log(f"Check-only passed! Ready to build 16.395 GiB SHNGROOT v2 image (AEA backend: {aea_backend}).")
+                log(f"Check-only passed! Ready to build the {build} SHNGROOT v2 image (AEA backend: {aea_backend}).")
                 return 0
 
             dmgs: list[dict] = []
@@ -916,8 +990,9 @@ def main() -> int:
         log(f"SUCCESS: {args.out} ({report['image_bytes']:,} B, {report['image_bytes'] / (1 << 30):.3f} GiB)")
         log(f"Report : {rep_path}")
         log(f"Manifest SHA-256: {report['manifest_sha256']}")
-        log("All 3 macOS windows + 3 .vroot hash tables verified 100% against OPD2515 boot.img pins!")
-        log("Next step: follow docs/FIRST_TIME_INSTALL.md Step 4 to write this image to /dev/block/by-name/unixnu.")
+        count = len(PINNED_WINDOWS)
+        log(f"All {count} {TARGET_PROFILE['os_name']} windows + {count} .vroot hash tables verified 100% against OPD2515 boot.img pins!")
+        log(f"Next step: {target['next_step']}")
         return 0
     except BuildError as err:
         print(f"ERROR: {err}", file=sys.stderr)

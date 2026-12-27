@@ -13,6 +13,7 @@ Outputs build/native-legacy-display/libNativeLegacyDisplay.late.a,
 build/opd2515-drivers/root-policies.bin (VROOTB01), and build-report.json
 so build-xnu-4k-baseline.sh links them when CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y.
 """
+from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
@@ -30,8 +31,10 @@ from kernel_target import ARCH, TRIPLE, check_object
 
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '26C5035r'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or not MACOS or BUILD != '26C5035r':
-    raise SystemExit(f'OPD2515 driver builder targets arm64e macOS 27.3 (26C5035r), got {ARCH} macos={MACOS} build={BUILD}')
+IPADOS = not MACOS
+if ARCH != 'arm64e' or (os.environ.get('UNIXNU_XNU_TARGET'), BUILD) not in (
+        ('macosx', '26C5035r'), ('ios', '24A446')):
+    raise SystemExit(f'OPD2515 driver builder targets arm64e macOS 27.3 (26C5035r) or iPadOS 27.0.1 (24A446), got {ARCH} macos={MACOS} build={BUILD}')
 
 ROOT = Path(__file__).resolve().parents[1]
 KITS = ROOT / 'kits/opd2515'
@@ -141,7 +144,7 @@ def object_vtable(data, symbols, name, count):
 obj_root = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 r_cpp = json.loads((obj_root / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 r_c = json.loads((obj_root / 'osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
-r_bsd = json.loads((obj_root / 'bsd/DEVELOPMENT/audit.o.json').read_text().strip().rstrip(','))
+r_bsd = json.loads((obj_root / 'bsd/DEVELOPMENT/audit.o.json').read_text().strip().rstrip(',')) if MACOS else None
 
 _SCRIPT_MTIME_NS = Path(__file__).resolve().stat().st_mtime_ns
 _FORCE_REBUILD = os.environ.get('OPD2515_FORCE_REBUILD') == '1'
@@ -236,6 +239,14 @@ def compile_record(record, src, dst, extra=(), werror=True):
     cmd += ['-Wno-unused-parameter', '-Wno-unnecessary-virtual-specifier', '-Wno-c99-designator',
             '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
             '-I', str(ROOT / '.cache/xnu-work/osfmk'), *extra]
+    if IPADOS:
+        cmd = [arg for arg in cmd if arg != '-DXNU_TARGET_OS_OSX=1']
+        for define in ('XNU_TARGET_OS_OSX', 'XNU_TARGET_OS_OSX=1'):
+            if define in cmd:
+                index = cmd.index(define)
+                require(index > 0 and cmd[index - 1] == '-D', 'Unexpected OSX target flag')
+                del cmd[index - 1:index + 1]
+        cmd.extend(['-Wno-incompatible-sysroot', '-DOPD2515_IPADOS=1'])
     dep_path = Path(str(dst) + '.d')
     sig_path = Path(str(dst) + '.cmd.sha')
     cwd = Path(record['directory'])
@@ -289,9 +300,9 @@ MACOS_CONSTANTS = (
     f"static constexpr unsigned kRequestDropReasons={R.get('drop_reasons', 0)},kRequestSwapInfoA={R.get('swap_info_a', 0)},kRequestSwapInfoB={R.get('swap_info_b', 0)};\n"
     f"static constexpr unsigned kLegacySwapInfoTime={D.get('swap_info_time', 0)},kLegacySwapInfoHeld={D.get('swap_info_held', 0)};\n"
     f"static constexpr unsigned kNotifyAsyncReference={N.get('async_reference', 0)},kNotifyMask={N.get('mask', 0)},kNotifyLastTime={N.get('last_time', 0)};\n"
-)
+) if MACOS else ''
 header = f'''// SPDX-License-Identifier: BSD-2-Clause-Patent
-// Generated from {ABI_PATH.name} for macOS 27.3 ({BUILD}) arm64e.
+// Generated from {ABI_PATH.name} for {"macOS 27.3" if MACOS else "iPadOS 27.0.1"} ({BUILD}) arm64e.
 #pragma once
 #include <IOKit/IOService.h>
 #include <libkern/libkern.h>
@@ -639,7 +650,7 @@ nld_patches = [
         '                if(m->unsigned32BitValue())return startDpOut();\n'
         '            }\n'
         '        }',
-    ),
+    ),  # startDpOut is declared only in the macOS display path.
     (
         '               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",kOSBooleanFalse) ||',
         '               !attributes->setObject("Chromaticity",chromaticity) || !attributes->setObject("DefaultColorSpaceIsSRGB",dpout?kOSBooleanTrue:kOSBooleanFalse) ||',
@@ -1724,7 +1735,7 @@ nld_patches = [
         '        const IOReturn sendErr=nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,\n'
         '                                                     kIOUserNotifyOptionCanDrop);\n'
         '        if(!dpout && sendErr)native_legacy_c2_stats[6]=(uint32_t)sendErr;',
-    ),
+    ),  # Only macOS provides the notification timestamp and async reference offsets.
     (
         '        native_legacy_c2_stats[1]=native_legacy_c2_stats[1]+1;\n'
         '        native_legacy_c2_stats[2]=((uint64_t)type<<32)|mask;',
@@ -1993,8 +2004,24 @@ nld_patches = [
 ]
 nld_patched = nld_orig
 for old, new in nld_patches:
+    if IPADOS and ('return startDpOut()' in new or 'kNotifyLastTime' in old):
+        continue
     assert old in nld_patched, f'NativeLegacyDisplay Stage 5C patch anchor missing: {old[:70]!r}'
     nld_patched = nld_patched.replace(old, new, 1)
+if IPADOS:
+    # All hooks have providers here. Keep the CPU-only fast path without optional Mach-O imports.
+    nld_patched = nld_patched.replace('#define NATIVE_GPU_TRACE_OPTIONAL\n', '')
+    nld_patched = nld_patched.replace(' __attribute__((weak_import))', '')
+    nld_patched = nld_patched.replace('if(&native_gpu_trace_enabled && ', 'if(')
+    nld_patched = nld_patched.replace('if(&native_adreno_fences && ', 'if(')
+    nld_patched = nld_patched.replace('if(&native_adreno_disarm_display_watch)', '')
+    nld_patched = nld_patched.replace(' && &native_adreno_register_display_wake', '')
+    nld_patched = nld_patched.replace(' && &native_adreno_arm_display_watch', '')
+    nld_patched = nld_patched.replace('if(!&native_adreno_surface_fence && !&native_adreno_fences_detail && !&native_adreno_fences)',
+                                      'if(!opd2515_gpu_agx_up())')
+    nld_patched = nld_patched.replace('known=&native_adreno_fences_detail?', 'known=')
+    nld_patched = nld_patched.replace('(&submitted,&retired,detail):\n                (&native_adreno_fences && native_adreno_fences(&submitted,&retired));',
+                                      '(&submitted,&retired,detail);')
 nld_src = OUT / 'NativeLegacyDisplay.cpp'
 write_if_changed(nld_src, nld_patched)
 
@@ -2134,8 +2161,13 @@ __attribute__((visibility("hidden"))) void native_gpu_trace_record(uint32_t, uin
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 
-print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
+if MACOS:
+    print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
+else:
+    gop.mkdir(parents=True, exist_ok=True)
+    compile_cpp(ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', gop / 'NativeGOPPresenter.o')
+    check_object((gop / 'NativeGOPPresenter.o').read_bytes(), 'NativeGOPPresenter')
 gop_late = gop / 'NativeGOPPresenter.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp', gop / 'NativeGOPPresenter.o', gop_late])
@@ -2172,16 +2204,23 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 
 # 26C5035r AppleARMPlatform. The first 272 entries have the same IOService
 # discriminators as the display fixture. Entry 272 is handlePCCUpdate(int,int).
-require(BASE == 272 and abi['kernelcache_sha256'] ==
-        'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
-        'Backlight requires the reviewed 26C5035r kernel collection')
+if MACOS:
+    require(BASE == 272 and abi['kernelcache_sha256'] ==
+            'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9',
+            'Backlight requires the reviewed 26C5035r kernel collection')
+else:
+    BL_ABI_PATH = ABI_PATH.with_name(f'arm-backlight-{BUILD}.json')
+    bl_abi = json.loads(BL_ABI_PATH.read_text())
+    require(BASE == bl_abi['base_slots'] == 168 and bl_abi['kernelcache_sha256'] == abi['kernelcache_sha256']
+            and bl_abi['collection_slide'] == abi['collection_slide']
+            and int(bl_abi['method_diversity'], 16) == 0x652d, 'Backlight requires the 24A446 collection')
 bl_obj = BOARD_OUT / 'Opd2515Backlight.o'
 compile_cpp(KITS / 'Opd2515Backlight.cpp', bl_obj,
             ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
 bl_raw = bl_obj.read_bytes()
 bl_symbols = object_symbols(bl_raw)
 bl_entries = object_vtable(bl_raw, bl_symbols, '__ZTV16Opd2515Backlight', BASE + 2)
-require(all(bl_entries[:-1]) and bl_entries[-1] is None, 'Backlight must have 273 slots')
+require(all(bl_entries[:-1]) and bl_entries[-1] is None, f'Backlight must have {BASE + 1} slots')
 for index, (name, word) in enumerate(bl_entries[:-1]):
     div = slots[index][1] if index < BASE else 0x652d
     require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == div,
@@ -2193,6 +2232,9 @@ bl_imports = {
     '__ZN17AppleARMBacklightC2EPK11OSMetaClass': 0xfffffe0008ce9e74,
     '__ZN17AppleARMBacklightD2Ev': 0xfffffe0008ce9f04,
 }
+if IPADOS:
+    bl_imports = {name: int(va, 16) for name, va in bl_abi['bindings'].items()}
+    require(int(bl_abi['instance_size'], 16) == 0x370, 'Backlight instance layout mismatch')
 bl_text, bl_addresses = '.text\n.p2align 2\n', ''
 for name in sorted(n for n, _, k in bl_symbols if k == 1 and '17AppleARMBacklight' in n):
     require(name in bl_imports, f'Unqualified backlight import {name}')
@@ -2209,7 +2251,7 @@ for stem, source in [('bl-bindings', bl_text), ('bl-addresses', bl_addresses)]:
 bl_late = BOARD_OUT / 'Opd2515Backlight.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_Opd2515Backlight.cpp', bl_obj, bl_late])
-print('OPD2515 AppleARMBacklight: 273 ABI slots verified')
+print(f'OPD2515 AppleARMBacklight: {BASE + 1} ABI slots verified')
 
 # 4. SoftwareAES (NativeAES + SoftwareAesProbe bound to software-aes-26C5035r.json)
 AES_OUT = BOARD_OUT / 'software-aes'
@@ -2263,104 +2305,105 @@ compile_cpp(aes_probe, AES_OUT / 'SoftwareAesProbe.o')
 print(f'SoftwareAES: {len(aes_used)} original bindings, {aes_vt} matches {len(aes_slots)} diversities')
 
 # 4b. Built-in en0 Ethernet controller (Opd2515Ethernet bound to net-ether-26C5035r.json)
-ETH_OUT = BOARD_OUT / 'ethernet'
-ETH_OUT.mkdir(parents=True, exist_ok=True)
-eth_abi = json.loads(ETH_ABI_PATH.read_text())
-require(eth_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Ethernet fixture of the same collection')
-macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
-ionet_candidates = [
-    ROOT / '.cache/IONetworkingFamily-188',
-    ROOT.parents[4] / '.cache/IONetworkingFamily-188' if len(ROOT.parents) > 4 else ROOT / '.cache/IONetworkingFamily-188',
-]
-ionet = next((p for p in ionet_candidates if (p / 'IONetworkController.h').is_file()), None)
-if ionet is None:
-    ionet = ROOT / '.cache/IONetworkingFamily-188'
-    ionet.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
-                    'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
-ionet_include = ETH_OUT / 'include/IOKit'
-ionet_include.mkdir(parents=True, exist_ok=True)
-if not (ionet_include / 'network').exists():
-    (ionet_include / 'network').symlink_to(ionet.resolve())
+if MACOS:
+    ETH_OUT = BOARD_OUT / 'ethernet'
+    ETH_OUT.mkdir(parents=True, exist_ok=True)
+    eth_abi = json.loads(ETH_ABI_PATH.read_text())
+    require(eth_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'Ethernet fixture of the same collection')
+    macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+    ionet_candidates = [
+        ROOT / '.cache/IONetworkingFamily-188',
+        ROOT.parents[4] / '.cache/IONetworkingFamily-188' if len(ROOT.parents) > 4 else ROOT / '.cache/IONetworkingFamily-188',
+    ]
+    ionet = next((p for p in ionet_candidates if (p / 'IONetworkController.h').is_file()), None)
+    if ionet is None:
+        ionet = ROOT / '.cache/IONetworkingFamily-188'
+        ionet.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(['git', 'clone', '-q', '--depth', '1', '--branch', 'IONetworkingFamily-188',
+                        'https://github.com/apple-oss-distributions/IONetworkingFamily.git', str(ionet)], check=True)
+    ionet_include = ETH_OUT / 'include/IOKit'
+    ionet_include.mkdir(parents=True, exist_ok=True)
+    if not (ionet_include / 'network').exists():
+        (ionet_include / 'network').symlink_to(ionet.resolve())
 
-eth_src = KITS / 'Opd2515Ethernet.cpp'
-usbnet_src = KITS / 'Opd2515UsbNet.cpp'
-eth_flags = (
-    '-I', str(ETH_OUT / 'include'),
-    '-I', str(KITS),
-    '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
-    f'-DOPD2515_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
-    f'-DOPD2515_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}',
-)
-run_parallel([
-    (compile_cpp, eth_src, ETH_OUT / 'Opd2515Ethernet.o', eth_flags, True),
-    (compile_cpp, usbnet_src, ETH_OUT / 'Opd2515UsbNet.o', eth_flags + ('-mgeneral-regs-only',), True),
-])
-eth_raw = (ETH_OUT / 'Opd2515Ethernet.o').read_bytes()
-eth_found = object_symbols(eth_raw)
-usbnet_raw = (ETH_OUT / 'Opd2515UsbNet.o').read_bytes()
-usbnet_found = object_symbols(usbnet_raw)
-eth_pure = int(eth_abi['pure_target'], 16)
-eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
-eth_family = tuple(f'{len(c)}{c}' for c in (
-    'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
-    'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
-eth_used = ({n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)} |
-            {n for n, _, k in usbnet_found if k == 1 and any(c in n for c in eth_family)})
+    eth_src = KITS / 'Opd2515Ethernet.cpp'
+    usbnet_src = KITS / 'Opd2515UsbNet.cpp'
+    eth_flags = (
+        '-I', str(ETH_OUT / 'include'),
+        '-I', str(KITS),
+        '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+        f'-DOPD2515_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
+        f'-DOPD2515_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}',
+    )
+    run_parallel([
+        (compile_cpp, eth_src, ETH_OUT / 'Opd2515Ethernet.o', eth_flags, True),
+        (compile_cpp, usbnet_src, ETH_OUT / 'Opd2515UsbNet.o', eth_flags + ('-mgeneral-regs-only',), True),
+    ])
+    eth_raw = (ETH_OUT / 'Opd2515Ethernet.o').read_bytes()
+    eth_found = object_symbols(eth_raw)
+    usbnet_raw = (ETH_OUT / 'Opd2515UsbNet.o').read_bytes()
+    usbnet_found = object_symbols(usbnet_raw)
+    eth_pure = int(eth_abi['pure_target'], 16)
+    eth_bindings = {n: int(v, 16) + slide for n, v in eth_abi['bindings'].items()}
+    eth_family = tuple(f'{len(c)}{c}' for c in (
+        'IONetworkController', 'IOEthernetController', 'IONetworkMedium',
+        'IONetworkInterface', 'IOEthernetInterface', 'IOOutputQueue'))
+    eth_used = ({n for n, _, k in eth_found if k == 1 and any(c in n for c in eth_family)} |
+                {n for n, _, k in usbnet_found if k == 1 and any(c in n for c in eth_family)})
 
-def eth_family_vtable(raw_obj, found_syms, cls, base, vt_slots):
-    vt = f'__ZTV{len(cls)}{cls}'
-    own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
-    entries = object_vtable(raw_obj, found_syms, vt, len(vt_slots) + 1)
-    require(all(entries[:len(vt_slots)]) and entries[len(vt_slots)] is None,
-            f'{vt}: exactly the {len(vt_slots)} {base} entries')
-    override_slot = {}
-    for i, (name, word) in enumerate(entries[:len(vt_slots)]):
-        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == vt_slots[i][1],
-                f'{vt} slot {i} ({name}) signed with original diversity {vt_slots[i][1]:#x}')
-        if name.startswith(own):
-            override_slot[name[len(own[0]) if name.startswith(own[0]) else len(own[1]):]] = i
-        elif any(c in name for c in eth_family):
-            require(vt_slots[i][0] != eth_pure, f'{vt} slot {i}: abstract original slot is implemented')
-            require(eth_bindings.setdefault(name, vt_slots[i][0] + slide) == vt_slots[i][0] + slide,
-                    f'{vt} slot {i} ({name}) is the original entry')
+    def eth_family_vtable(raw_obj, found_syms, cls, base, vt_slots):
+        vt = f'__ZTV{len(cls)}{cls}'
+        own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
+        entries = object_vtable(raw_obj, found_syms, vt, len(vt_slots) + 1)
+        require(all(entries[:len(vt_slots)]) and entries[len(vt_slots)] is None,
+                f'{vt}: exactly the {len(vt_slots)} {base} entries')
+        override_slot = {}
+        for i, (name, word) in enumerate(entries[:len(vt_slots)]):
+            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == vt_slots[i][1],
+                    f'{vt} slot {i} ({name}) signed with original diversity {vt_slots[i][1]:#x}')
+            if name.startswith(own):
+                override_slot[name[len(own[0]) if name.startswith(own[0]) else len(own[1]):]] = i
+            elif any(c in name for c in eth_family):
+                require(vt_slots[i][0] != eth_pure, f'{vt} slot {i}: abstract original slot is implemented')
+                require(eth_bindings.setdefault(name, vt_slots[i][0] + slide) == vt_slots[i][0] + slide,
+                        f'{vt} slot {i} ({name}) is the original entry')
+            else:
+                require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within IOService slots')
+        for name in sorted(eth_used - set(eth_bindings)):
+            tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}') if name.startswith(q)), None)
+            if tail in override_slot:
+                eth_bindings[name] = vt_slots[override_slot[tail]][0] + slide
+        eth_used.update(e[0] for e in entries[:len(vt_slots)]
+                        if not e[0].startswith(own) and any(c in e[0] for c in eth_family))
+        return vt
+
+    eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
+    eth_if_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
+    eth_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515Ethernet', 'IOEthernetController', eth_slots)
+    eth_if_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515WifiInterface', 'IOEthernetInterface', eth_if_slots)
+    usbnet_vt = eth_family_vtable(usbnet_raw, usbnet_found, 'Opd2515UsbNet', 'IOEthernetController', eth_slots)
+    require(not (eth_used - set(eth_bindings)), f'Ethernet imports bound: {sorted(eth_used - set(eth_bindings))}')
+    eth_text, eth_addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(eth_used):
+        va = eth_bindings[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            eth_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
         else:
-            require(i < BASE, f'{vt} slot {i} ({name}) is a kernel method within IOService slots')
-    for name in sorted(eth_used - set(eth_bindings)):
-        tail = next((name[len(q):] for q in (f'__ZN{len(base)}{base}', f'__ZNK{len(base)}{base}') if name.startswith(q)), None)
-        if tail in override_slot:
-            eth_bindings[name] = vt_slots[override_slot[tail]][0] + slide
-    eth_used.update(e[0] for e in entries[:len(vt_slots)]
-                    if not e[0].startswith(own) and any(c in e[0] for c in eth_family))
-    return vt
-
-eth_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['slots']]
-eth_if_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
-eth_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515Ethernet', 'IOEthernetController', eth_slots)
-eth_if_vt = eth_family_vtable(eth_raw, eth_found, 'Opd2515WifiInterface', 'IOEthernetInterface', eth_if_slots)
-usbnet_vt = eth_family_vtable(usbnet_raw, usbnet_found, 'Opd2515UsbNet', 'IOEthernetController', eth_slots)
-require(not (eth_used - set(eth_bindings)), f'Ethernet imports bound: {sorted(eth_used - set(eth_bindings))}')
-eth_text, eth_addresses = '.text\n.p2align 2\n', ''
-for name in sorted(eth_used):
-    va = eth_bindings[name]
-    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
-        eth_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        eth_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-        eth_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-write_if_changed(ETH_OUT / 'eth-bindings.S', eth_text)
-write_if_changed(ETH_OUT / 'eth-addresses.S', eth_addresses)
-for stem in ('eth-bindings', 'eth-addresses'):
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / f'{stem}.S', '-o', ETH_OUT / f'{stem}.o'])
-eth_late = ETH_OUT / 'Opd2515Ethernet.late.o'
-usbnet_late = ETH_OUT / 'Opd2515UsbNet.late.o'
-run_parallel([
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Ethernet.cpp', ETH_OUT / 'Opd2515Ethernet.o', eth_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515UsbNet.cpp', ETH_OUT / 'Opd2515UsbNet.o', usbnet_late]),
-])
-print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
+            eth_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            eth_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    write_if_changed(ETH_OUT / 'eth-bindings.S', eth_text)
+    write_if_changed(ETH_OUT / 'eth-addresses.S', eth_addresses)
+    for stem in ('eth-bindings', 'eth-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', ETH_OUT / f'{stem}.S', '-o', ETH_OUT / f'{stem}.o'])
+    eth_late = ETH_OUT / 'Opd2515Ethernet.late.o'
+    usbnet_late = ETH_OUT / 'Opd2515UsbNet.late.o'
+    run_parallel([
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515Ethernet.cpp', ETH_OUT / 'Opd2515Ethernet.o', eth_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515UsbNet.cpp', ETH_OUT / 'Opd2515UsbNet.o', usbnet_late]),
+    ])
+    print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} + {usbnet_vt} ({len(eth_slots)}) + {eth_if_vt} ({len(eth_if_slots)}) diversities matched')
 
 # 4c. Stage 4.1..4.4 Adreno 829 (gen80900) GPU/GMU Bring-up & AGXAccelerator + SHA-Pinned Firmware Object
 gpu_probe_src = KITS / 'Opd2515GpuProbe.cpp'
@@ -2427,12 +2470,13 @@ board_tasks = [
     (compile_cpp, camera_svc_src, BOARD_OUT / 'Opd2515CameraService.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
     (compile_cpp, smc_src, BOARD_OUT / 'Opd2515Smc.o', ('-I', str(KITS), '-mgeneral-regs-only'), True),
 ]
-for qname in qcom_c_names:
-    qsrc = QCOM_DIR / qname
-    qobj = BOARD_OUT / f'qcom_{qsrc.stem}.o'
-    board_tasks.append((compile_c, qsrc, qobj, ('-I', str(QCOM_DIR), '-mgeneral-regs-only'), True))
-    qcom_objs.append(qobj)
-    qcom_srcs.append(qsrc)
+if MACOS:
+    for qname in qcom_c_names:
+        qsrc = QCOM_DIR / qname
+        qobj = BOARD_OUT / f'qcom_{qsrc.stem}.o'
+        board_tasks.append((compile_c, qsrc, qobj, ('-I', str(QCOM_DIR), '-mgeneral-regs-only'), True))
+        qcom_objs.append(qobj)
+        qcom_srcs.append(qsrc)
 
 fw_src = KITS / 'Opd2515Firmware.c'
 rproc_src = KITS / 'Opd2515Rproc.cpp'
@@ -2555,143 +2599,157 @@ touch_probe_src = KITS / 'Opd2515TouchProbe.cpp'
 geni_spi_src = ROOT / 'drivers/QcomGeniSpi/GeniSpi.c'
 
 # Stage 7D.5 S2/S3: ArmSmmu4K live kit + QcomIris HFI Gen2 + VideoToolbox Paravirtualization
-SMMU4K_DIR = ROOT.parents[4] / 'kits/ArmSmmu4K'
-IRIS_DIR = KITS / 'qcom_iris'
-IRIS_LINUX_DIR = IRIS_DIR / 'deps/linux/drivers/media/platform/qcom/iris'
-smmu4k_srcs = [
-    SMMU4K_DIR / name for name in (
-        'ArmSmmu4K.c', 'ArmSmmu4KAudit.c', 'ArmSmmu4KContext.c', 'ArmSmmu4KLive.c',
-        'ArmSmmu4KMmio.c', 'ArmSmmu4KProgram.c', 'ArmSmmu4KStreams.c', 'ArmSmmu4KTableMemory.c',
+if MACOS:
+    SMMU4K_DIR = ROOT.parents[4] / 'kits/ArmSmmu4K'
+    IRIS_DIR = KITS / 'qcom_iris'
+    IRIS_LINUX_DIR = IRIS_DIR / 'deps/linux/drivers/media/platform/qcom/iris'
+    smmu4k_srcs = [
+        SMMU4K_DIR / name for name in (
+            'ArmSmmu4K.c', 'ArmSmmu4KAudit.c', 'ArmSmmu4KContext.c', 'ArmSmmu4KLive.c',
+            'ArmSmmu4KMmio.c', 'ArmSmmu4KProgram.c', 'ArmSmmu4KStreams.c', 'ArmSmmu4KTableMemory.c',
+        )
+    ]
+    iris_c_srcs = sorted((IRIS_DIR / 'src').glob('*.c')) + [IRIS_LINUX_DIR / 'iris_vpu_buffer.c']
+    iris_c_incs = (
+        '-I', str(IRIS_DIR / 'include'),
+        '-I', str(IRIS_DIR / 'src'),
+        '-I', str(IRIS_DIR / 'shim'),
+        '-I', str(IRIS_LINUX_DIR),
+        '-I', str(SMMU4K_DIR),
+        '-Os', '-mgeneral-regs-only',
     )
-]
-iris_c_srcs = sorted((IRIS_DIR / 'src').glob('*.c')) + [IRIS_LINUX_DIR / 'iris_vpu_buffer.c']
-iris_c_incs = (
-    '-I', str(IRIS_DIR / 'include'),
-    '-I', str(IRIS_DIR / 'src'),
-    '-I', str(IRIS_DIR / 'shim'),
-    '-I', str(IRIS_LINUX_DIR),
-    '-I', str(SMMU4K_DIR),
-    '-Os', '-mgeneral-regs-only',
-)
-smmu4k_objs = []
-for ssrc in smmu4k_srcs:
-    sobj = BOARD_OUT / f'smmu4k_{ssrc.stem}.o'
-    board_tasks.append((compile_c, ssrc, sobj, ('-I', str(SMMU4K_DIR), '-Os', '-mgeneral-regs-only'), False))
-    smmu4k_objs.append(sobj)
+    smmu4k_objs = []
+    for ssrc in smmu4k_srcs:
+        sobj = BOARD_OUT / f'smmu4k_{ssrc.stem}.o'
+        board_tasks.append((compile_c, ssrc, sobj, ('-I', str(SMMU4K_DIR), '-Os', '-mgeneral-regs-only'), False))
+        smmu4k_objs.append(sobj)
 
-iris_objs = []
-for isrc in iris_c_srcs:
-    iobj = BOARD_OUT / f'iris_{isrc.stem}.o'
-    board_tasks.append((compile_c, isrc, iobj, iris_c_incs, False))
-    iris_objs.append(iobj)
+    iris_objs = []
+    for isrc in iris_c_srcs:
+        iobj = BOARD_OUT / f'iris_{isrc.stem}.o'
+        board_tasks.append((compile_c, isrc, iobj, iris_c_incs, False))
+        iris_objs.append(iobj)
 
-iris_media_src = IRIS_DIR / 'kernel/IrisMedia.cpp'
-vt_host_src = IRIS_DIR / 'kernel/VtHost.cpp'
-vt_paravirt_src = IRIS_DIR / 'kernel/VtParavirt.cpp'
-iris_cpp_incs = (
-    '-I', str(KITS),
-    '-I', str(QCOM_DIR),
-    '-I', str(IRIS_DIR / 'include'),
-    '-I', str(IRIS_DIR / 'kernel'),
-    '-I', str(IRIS_DIR / 'shim'),
-    '-I', str(IRIS_LINUX_DIR),
-    '-I', str(SMMU4K_DIR),
-    '-Os', '-mgeneral-regs-only',
-)
+    iris_media_src = IRIS_DIR / 'kernel/IrisMedia.cpp'
+    vt_host_src = IRIS_DIR / 'kernel/VtHost.cpp'
+    vt_paravirt_src = IRIS_DIR / 'kernel/VtParavirt.cpp'
+    iris_cpp_incs = (
+        '-I', str(KITS),
+        '-I', str(QCOM_DIR),
+        '-I', str(IRIS_DIR / 'include'),
+        '-I', str(IRIS_DIR / 'kernel'),
+        '-I', str(IRIS_DIR / 'shim'),
+        '-I', str(IRIS_LINUX_DIR),
+        '-I', str(SMMU4K_DIR),
+        '-Os', '-mgeneral-regs-only',
+    )
 
 board_tasks += [
-    (compile_c, fw_src, BOARD_OUT / 'Opd2515Firmware.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, rproc_src, BOARD_OUT / 'Opd2515Rproc.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, stage6_src, BOARD_OUT / 'Opd2515Stage6.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, wifi_src, BOARD_OUT / 'Opd2515Wifi.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, wifi_net_src, BOARD_OUT / 'Opd2515WifiNet.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
-    (compile_cpp, wifi_awdl_src, BOARD_OUT / 'Opd2515WifiAwdl.o',
-     ('-I', str(KITS), '-Os', '-mgeneral-regs-only'), True),
-    (compile_cpp, bt_svc_src, BOARD_OUT / 'Opd2515BtService.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
-    (compile_bsd_c, bt_c_src, BOARD_OUT / 'Opd2515Bluetooth.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, battery_src, BOARD_OUT / 'Opd2515Battery.o',
-     ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
-    (compile_cpp, thermal_power_src, BOARD_OUT / 'Opd2515ThermalPower.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    *([
+        (compile_c, fw_src, BOARD_OUT / 'Opd2515Firmware.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, rproc_src, BOARD_OUT / 'Opd2515Rproc.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, stage6_src, BOARD_OUT / 'Opd2515Stage6.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, wifi_src, BOARD_OUT / 'Opd2515Wifi.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, wifi_net_src, BOARD_OUT / 'Opd2515WifiNet.o',
+         ('-I', str(KITS), '-mgeneral-regs-only'), True),
+        (compile_cpp, wifi_awdl_src, BOARD_OUT / 'Opd2515WifiAwdl.o',
+         ('-I', str(KITS), '-Os', '-mgeneral-regs-only'), True),
+        (compile_cpp, bt_svc_src, BOARD_OUT / 'Opd2515BtService.o',
+         ('-I', str(KITS), '-mgeneral-regs-only'), True),
+        (compile_bsd_c, bt_c_src, BOARD_OUT / 'Opd2515Bluetooth.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, battery_src, BOARD_OUT / 'Opd2515Battery.o',
+         ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
+        (compile_cpp, thermal_power_src, BOARD_OUT / 'Opd2515ThermalPower.o',
+         ('-I', str(KITS), '-mgeneral-regs-only'), True),
+    ] if MACOS else []),
     (compile_cpp, hwmon_src, BOARD_OUT / 'Opd2515HwMon.o',
      ('-I', str(KITS), '-mgeneral-regs-only',
       f'-DOPD2515_BUILD_SHA="{OPD_BUILD_SHA}"',
       f'-DOPD2515_BUILD_RELEASE="{OPD_BUILD_RELEASE}"',
       f'-DOPD2515_BUILD_ID="{OPD_BUILD_ID}"'), True),
-    (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
-     ('-I', str(KITS), '-mgeneral-regs-only'), True),
-    (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),
-    (compile_cpp, sensors_src, BOARD_OUT / 'Opd2515Sensors.o',
-     ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
-    (compile_cpp, iris_media_src, BOARD_OUT / 'iris_IrisMedia.o', iris_cpp_incs, False),
-    (compile_cpp, vt_host_src, BOARD_OUT / 'iris_VtHost.o', iris_cpp_incs, False),
-    (compile_cpp, vt_paravirt_src, BOARD_OUT / 'iris_VtParavirt.o', iris_cpp_incs, False),
-    (compile_cpp, audio_dev_src, BOARD_OUT / 'Opd2515AudioDevice.o',
-     ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
+    *([
+        (compile_bsd_c, vfs_fw_src, BOARD_OUT / 'Opd2515VfsFw.o',
+         ('-I', str(KITS), '-mgeneral-regs-only'), True),
+        (compile_cpp, video_probe_src, BOARD_OUT / 'Opd2515VideoProbe.o', iris_cpp_incs, True),
+        (compile_cpp, sensors_src, BOARD_OUT / 'Opd2515Sensors.o',
+         ('-I', str(KITS), '-I', str(QCOM_DIR), '-mgeneral-regs-only'), True),
+        (compile_cpp, iris_media_src, BOARD_OUT / 'iris_IrisMedia.o', iris_cpp_incs, False),
+        (compile_cpp, vt_host_src, BOARD_OUT / 'iris_VtHost.o', iris_cpp_incs, False),
+        (compile_cpp, vt_paravirt_src, BOARD_OUT / 'iris_VtParavirt.o', iris_cpp_incs, False),
+        (compile_cpp, audio_dev_src, BOARD_OUT / 'Opd2515AudioDevice.o',
+         ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), True),
+    ] if MACOS else []),
     (compile_c, geni_spi_src, BOARD_OUT / 'GeniSpi.o',
      ('-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'), True),
     (compile_cpp, touch_probe_src, BOARD_OUT / 'Opd2515TouchProbe.o',
      ('-I', str(KITS), '-I', str(ROOT / 'drivers/QcomGeniSpi'), '-mgeneral-regs-only'), True),
 ]
+if IPADOS:
+    stub_src = KITS / 'Opd2515IpadosStubs.cpp'
+    core_sources = (crash_dump_src, dpu_probe_src, hw_survey_src, buttons_src, rtc_src, usb_src,
+                    lpm_src, dog_src, bootguard_src, disp_cold_src, ufs_park_src, pmic_irq_src,
+                    hwmon_src, geni_spi_src, touch_probe_src)
+    board_tasks = [task for task in board_tasks if task[1] in core_sources]
+    board_tasks.append((compile_cpp, stub_src, BOARD_OUT / 'Opd2515IpadosStubs.o',
+                        ('-I', str(KITS), '-mgeneral-regs-only'), True))
 run_parallel(board_tasks)
 
 # IOSurface.kext's members the GPU driver calls so that a CPU lock waits for the GPU (Opd2515AgxSurface.h). Addresses of
 # the reviewed 26C5035r collection, each found by its own name in the symbol table of com.apple.iokit.IOSurface.
-surf_imports = {
-    '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
-    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
-    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
-    '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
-    '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
-    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
-    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
-    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
-    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
-}
-surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
-require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
-surf_text, surf_addresses = '.text\n.p2align 2\n', ''
-for name, va in sorted(surf_imports.items()):
-    surf_addresses += f'.globl {name}.original\n.set {name}.original, {va + slide:#x}\n'
-    surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-for stem, source in [('surf-bindings', surf_text), ('surf-addresses', surf_addresses)]:
-    write_if_changed(BOARD_OUT / f'{stem}.S', source)
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
-         BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
+if MACOS:
+    surf_imports = {
+        '__ZN13IOSurfaceRoot4rootEv': 0xfffffe000aef1b04,
+        '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+        '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+        '__ZNK9IOSurface21getCurrentDeviceCacheEv': 0xfffffe000aee2718,
+        '__ZN9IOSurface19getMemoryDescriptorEP9IOService': 0xfffffe000aee263c,
+        '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+        '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+        '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+        '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+    }
+    surf_used = {n for n, _, k in object_symbols((BOARD_OUT / 'Opd2515AgxAccelerator.o').read_bytes()) if k == 1 and 'IOSurface' in n}
+    require(surf_used == set(surf_imports), f'IOSurface imports of the GPU driver: {sorted(surf_used ^ set(surf_imports))}')
+    surf_text, surf_addresses = '.text\n.p2align 2\n', ''
+    for name, va in sorted(surf_imports.items()):
+        surf_addresses += f'.globl {name}.original\n.set {name}.original, {va + slide:#x}\n'
+        surf_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    for stem, source in [('surf-bindings', surf_text), ('surf-addresses', surf_addresses)]:
+        write_if_changed(BOARD_OUT / f'{stem}.S', source)
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+             BOARD_OUT / f'{stem}.S', '-o', BOARD_OUT / f'{stem}.o'])
 
-agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
-battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
-camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
-smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
-audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
-vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
-run_parallel([
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp',
-           BOARD_OUT / 'Opd2515AgxAccelerator.o', agx_accel_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Battery.cpp',
-           BOARD_OUT / 'Opd2515Battery.o', battery_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
-           BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
-           BOARD_OUT / 'Opd2515Smc.o', smc_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
-           BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
-    (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-           '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
-           BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
-])
+    agx_accel_late = BOARD_OUT / 'Opd2515AgxAccelerator.late.o'
+    battery_late = BOARD_OUT / 'Opd2515Battery.late.o'
+    camera_svc_late = BOARD_OUT / 'Opd2515CameraService.late.o'
+    smc_late = BOARD_OUT / 'Opd2515Smc.late.o'
+    audio_dev_late = BOARD_OUT / 'Opd2515AudioDevice.late.o'
+    vt_paravirt_late = BOARD_OUT / 'iris_VtParavirt.late.o'
+    run_parallel([
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515AgxAccelerator.cpp',
+               BOARD_OUT / 'Opd2515AgxAccelerator.o', agx_accel_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515Battery.cpp',
+               BOARD_OUT / 'Opd2515Battery.o', battery_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515CameraService.cpp',
+               BOARD_OUT / 'Opd2515CameraService.o', camera_svc_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515Smc.cpp',
+               BOARD_OUT / 'Opd2515Smc.o', smc_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_Opd2515AudioDevice.cpp',
+               BOARD_OUT / 'Opd2515AudioDevice.o', audio_dev_late]),
+        (run, [llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+               '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
+               BOARD_OUT / 'iris_VtParavirt.o', vt_paravirt_late]),
+    ])
 
 # 4d. Stage 5B.3 macOS 27.3 IOHIDDevice Touch Screen (Opd2515TouchHid, verified against hid-device-26C5035r.json)
 HID_OUT = ROOT / 'build/opd2515-hid'
@@ -2706,6 +2764,8 @@ iohid_inc.mkdir(parents=True, exist_ok=True)
 if not (iohid_inc / 'hid').exists():
     (iohid_inc / 'hid').symlink_to(iohid_dir.resolve())
 
+if IPADOS:
+    macsdk = run(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
 touch_hid_src = KITS / 'Opd2515TouchHid.cpp'
 compile_cpp(touch_hid_src, HID_OUT / 'Opd2515TouchHid.o',
             ('-I', str(HID_OUT / 'include'),
@@ -2767,168 +2827,174 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
 print(f'TouchHID: {len(hid_used)} original IOHIDDevice bindings, {hid_vt} matches {len(hid_slots)} diversities')
 
 # 4e. Phase A1.2 macOS 27.3 AppleUSBXHCI Host (Opd2515XhciHost, verified against usb-xhci-26C5035r.json)
-XHCI_OUT = ROOT / 'build/opd2515-xhci'
-XHCI_OUT.mkdir(parents=True, exist_ok=True)
-xhci_abi = json.loads(XHCI_ABI_PATH.read_text())
-require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'XHCI ABI matches kernelcache')
-xhci_src = KITS / 'Opd2515XhciHost.cpp'
-compile_cpp(xhci_src, XHCI_OUT / 'Opd2515XhciHost.o',
-            ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
-xhci_raw = (XHCI_OUT / 'Opd2515XhciHost.o').read_bytes()
-xhci_found = object_symbols(xhci_raw)
-xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
-xhci_pure = int(xhci_abi['pure_target'], 16)
-xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
-xhci_family = ('12AppleUSBXHCI',)
-xhci_used = {n for n, _, k in xhci_found if k == 1 and any(c in n for c in xhci_family)}
-xhci_vt = '__ZTV15Opd2515XhciHost'
-xhci_own = ('__ZN15Opd2515XhciHost', '__ZNK15Opd2515XhciHost')
-xhci_entries = object_vtable(xhci_raw, xhci_found, xhci_vt, len(xhci_slots) + 1)
-require(all(xhci_entries[:len(xhci_slots)]) and xhci_entries[len(xhci_slots)] is None,
-        f'{xhci_vt}: exactly the {len(xhci_slots)} AppleUSBXHCI entries')
-xhci_by_div = {}
-for idx, (_, div) in enumerate(xhci_slots):
-    xhci_by_div.setdefault(div, []).append(idx)
-xhci_override_slot = {}
-for i, (name, word) in enumerate(xhci_entries[:len(xhci_slots)]):
-    require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
-            f'{xhci_vt} slot {i} ({name}) signed with original diversity {xhci_slots[i][1]:#x}')
-    if name.startswith(xhci_own):
-        xhci_override_slot[name[len(xhci_own[0]) if name.startswith(xhci_own[0]) else len(xhci_own[1]):]] = i
-    elif any(c in name for c in xhci_family):
-        require(xhci_slots[i][0] != xhci_pure, f'{xhci_vt} slot {i}: abstract original slot is implemented')
-        require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide,
-                f'{xhci_vt} slot {i} ({name}) is the original entry')
-    else:
-        require(i < BASE, f'{xhci_vt} slot {i} ({name}) is a kernel method within IOService slots')
-for name in sorted(xhci_used - set(xhci_bindings)):
-    tail = next((name[len(q):] for q in ('__ZN12AppleUSBXHCI', '__ZNK12AppleUSBXHCI') if name.startswith(q)), None)
-    if tail in xhci_override_slot:
-        xhci_bindings[name] = xhci_slots[xhci_override_slot[tail]][0] + slide
-    else:
-        matches = xhci_by_div.get(discriminator(name[1:]), [])
-        if len(matches) == 1:
-            xhci_bindings[name] = xhci_slots[matches[0]][0] + slide
-xhci_used.update(e[0] for e in xhci_entries[:len(xhci_slots)]
-                 if not e[0].startswith(xhci_own) and any(c in e[0] for c in xhci_family))
-require(not (xhci_used - set(xhci_bindings)), f'XHCI imports bound: {sorted(xhci_used - set(xhci_bindings))}')
-xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
-for name in sorted(xhci_used):
-    va = xhci_bindings[name]
-    if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
-        xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
-    else:
-        xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
-        xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
-write_if_changed(XHCI_OUT / 'xhci-bindings.S', xhci_text)
-write_if_changed(XHCI_OUT / 'xhci-addresses.S', xhci_addresses)
-for stem in ('xhci-bindings', 'xhci-addresses'):
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', XHCI_OUT / f'{stem}.S', '-o', XHCI_OUT / f'{stem}.o'])
-xhci_late = XHCI_OUT / 'Opd2515XhciHost.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
-     '--globalize-symbol=__GLOBAL__sub_I_Opd2515XhciHost.cpp', XHCI_OUT / 'Opd2515XhciHost.o', xhci_late])
-print(f'XHCI: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches {len(xhci_slots)} diversities')
+if MACOS:
+    XHCI_OUT = ROOT / 'build/opd2515-xhci'
+    XHCI_OUT.mkdir(parents=True, exist_ok=True)
+    xhci_abi = json.loads(XHCI_ABI_PATH.read_text())
+    require(xhci_abi['kernelcache_sha256'] == abi['kernelcache_sha256'], 'XHCI ABI matches kernelcache')
+    xhci_src = KITS / 'Opd2515XhciHost.cpp'
+    compile_cpp(xhci_src, XHCI_OUT / 'Opd2515XhciHost.o',
+                ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only'), werror=True)
+    xhci_raw = (XHCI_OUT / 'Opd2515XhciHost.o').read_bytes()
+    xhci_found = object_symbols(xhci_raw)
+    xhci_slots = [(int(t, 16), int(d, 16)) for t, d in xhci_abi['slots']]
+    xhci_pure = int(xhci_abi['pure_target'], 16)
+    xhci_bindings = {n: int(v, 16) + slide for n, v in xhci_abi['bindings'].items()}
+    xhci_family = ('12AppleUSBXHCI',)
+    xhci_used = {n for n, _, k in xhci_found if k == 1 and any(c in n for c in xhci_family)}
+    xhci_vt = '__ZTV15Opd2515XhciHost'
+    xhci_own = ('__ZN15Opd2515XhciHost', '__ZNK15Opd2515XhciHost')
+    xhci_entries = object_vtable(xhci_raw, xhci_found, xhci_vt, len(xhci_slots) + 1)
+    require(all(xhci_entries[:len(xhci_slots)]) and xhci_entries[len(xhci_slots)] is None,
+            f'{xhci_vt}: exactly the {len(xhci_slots)} AppleUSBXHCI entries')
+    xhci_by_div = {}
+    for idx, (_, div) in enumerate(xhci_slots):
+        xhci_by_div.setdefault(div, []).append(idx)
+    xhci_override_slot = {}
+    for i, (name, word) in enumerate(xhci_entries[:len(xhci_slots)]):
+        require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == xhci_slots[i][1],
+                f'{xhci_vt} slot {i} ({name}) signed with original diversity {xhci_slots[i][1]:#x}')
+        if name.startswith(xhci_own):
+            xhci_override_slot[name[len(xhci_own[0]) if name.startswith(xhci_own[0]) else len(xhci_own[1]):]] = i
+        elif any(c in name for c in xhci_family):
+            require(xhci_slots[i][0] != xhci_pure, f'{xhci_vt} slot {i}: abstract original slot is implemented')
+            require(xhci_bindings.setdefault(name, xhci_slots[i][0] + slide) == xhci_slots[i][0] + slide,
+                    f'{xhci_vt} slot {i} ({name}) is the original entry')
+        else:
+            require(i < BASE, f'{xhci_vt} slot {i} ({name}) is a kernel method within IOService slots')
+    for name in sorted(xhci_used - set(xhci_bindings)):
+        tail = next((name[len(q):] for q in ('__ZN12AppleUSBXHCI', '__ZNK12AppleUSBXHCI') if name.startswith(q)), None)
+        if tail in xhci_override_slot:
+            xhci_bindings[name] = xhci_slots[xhci_override_slot[tail]][0] + slide
+        else:
+            matches = xhci_by_div.get(discriminator(name[1:]), [])
+            if len(matches) == 1:
+                xhci_bindings[name] = xhci_slots[matches[0]][0] + slide
+    xhci_used.update(e[0] for e in xhci_entries[:len(xhci_slots)]
+                     if not e[0].startswith(xhci_own) and any(c in e[0] for c in xhci_family))
+    require(not (xhci_used - set(xhci_bindings)), f'XHCI imports bound: {sorted(xhci_used - set(xhci_bindings))}')
+    xhci_text, xhci_addresses = '.text\n.p2align 2\n', ''
+    for name in sorted(xhci_used):
+        va = xhci_bindings[name]
+        if name.endswith('10gMetaClassE') or name.startswith('__ZTV'):
+            xhci_addresses += f'.globl {name}\n.set {name}, {va:#x}\n'
+        else:
+            xhci_addresses += f'.globl {name}.original\n.set {name}.original, {va:#x}\n'
+            xhci_text += f'.globl {name}\n{name}:\n bti c\n b {name}.original\n'
+    write_if_changed(XHCI_OUT / 'xhci-bindings.S', xhci_text)
+    write_if_changed(XHCI_OUT / 'xhci-addresses.S', xhci_addresses)
+    for stem in ('xhci-bindings', 'xhci-addresses'):
+        run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', XHCI_OUT / f'{stem}.S', '-o', XHCI_OUT / f'{stem}.o'])
+    xhci_late = XHCI_OUT / 'Opd2515XhciHost.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
+         '--globalize-symbol=__GLOBAL__sub_I_Opd2515XhciHost.cpp', XHCI_OUT / 'Opd2515XhciHost.o', xhci_late])
+    print(f'XHCI: {len(xhci_used)} original AppleUSBXHCI bindings, {xhci_vt} matches {len(xhci_slots)} diversities')
 
-board_dir = KITS.resolve().parent
-repo_root = board_dir.parents[1] if len(board_dir.parents) > 1 else ROOT
-sys.path.insert(0, str(repo_root / 'scripts'))
-from firmware_pins import describe_pins, matches_pin, read_pins
-gpu_fw_pins = board_dir / 'configs/gpu-firmware.pins'
-gpu_fw_dir = Path(os.environ.get('OPD2515_GPU_FW_DIR') or str(repo_root / 'inputs/gpu-firmware'))
-gpu_fw_symbols = {
-    'gen80900_gmu.bin': 'opd2515_gmu_fw',
-    'gen80900_sqe.fw': 'opd2515_sqe_fw',
-    'gen80900_zap.mbn': 'opd2515_zap_fw',
-}
-gpu_fw_obj = None
-gpu_fw_pinned = {}
-if gpu_fw_pins.is_file():
-    parsed_pins = read_pins(gpu_fw_pins)
-    require(set(parsed_pins) == set(gpu_fw_symbols), f'{gpu_fw_pins}: incomplete firmware pins')
-    if all((gpu_fw_dir / fn).is_file() for fn in gpu_fw_symbols):
-        fw_c_lines = [
-            '/* Auto-generated from local inputs/gpu-firmware/ verified against gpu-firmware.pins.',
-            ' * Private firmware bytes: NEVER commit this file. */',
-            '#include <stdint.h>',
-            '',
-        ]
-        total_fw_bytes = 0
-        for fname in sorted(gpu_fw_symbols):
-            blob = (gpu_fw_dir / fname).read_bytes()
-            got_sha = hashlib.sha256(blob).hexdigest()
-            variants = parsed_pins[fname]
-            require(matches_pin(variants, got_sha, len(blob)),
-                    f'{gpu_fw_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
-            sym = gpu_fw_symbols[fname]
-            gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
-            total_fw_bytes += len(blob)
-            fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            fw_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
-            fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
-            for off in range(0, len(blob), 16):
-                fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
-            fw_c_lines.append('};')
-            fw_c_lines.append('__attribute__((used, visibility("hidden")))')
-            fw_c_lines.append(f'const uint64_t {sym}_size = {len(blob)}ULL;')
-            fw_c_lines.append('')
-        fw_c_path = BOARD_OUT / 'Opd2515GpuFirmware.c'
-        write_if_changed(fw_c_path, '\n'.join(fw_c_lines))
-        gpu_fw_obj = BOARD_OUT / 'Opd2515GpuFirmware.o'
-        compile_c(fw_c_path, gpu_fw_obj, ('-mgeneral-regs-only',), werror=True)
-        print(f'OPD2515 GPU Firmware: pinned & linked {len(gpu_fw_pinned)} images ({total_fw_bytes} B)')
-    else:
-        print(f'OPD2515 GPU Firmware: {gpu_fw_dir} incomplete; linking weak empty defaults')
+    board_dir = KITS.resolve().parent
+    repo_root = board_dir.parents[1] if len(board_dir.parents) > 1 else ROOT
+    sys.path.insert(0, str(repo_root / 'scripts'))
+    from firmware_pins import describe_pins, matches_pin, read_pins
+    gpu_fw_pins = board_dir / 'configs/gpu-firmware.pins'
+    gpu_fw_dir = Path(os.environ.get('OPD2515_GPU_FW_DIR') or str(repo_root / 'inputs/gpu-firmware'))
+    gpu_fw_symbols = {
+        'gen80900_gmu.bin': 'opd2515_gmu_fw',
+        'gen80900_sqe.fw': 'opd2515_sqe_fw',
+        'gen80900_zap.mbn': 'opd2515_zap_fw',
+    }
+    gpu_fw_obj = None
+    gpu_fw_pinned = {}
+    if gpu_fw_pins.is_file():
+        parsed_pins = read_pins(gpu_fw_pins)
+        require(set(parsed_pins) == set(gpu_fw_symbols), f'{gpu_fw_pins}: incomplete firmware pins')
+        if all((gpu_fw_dir / fn).is_file() for fn in gpu_fw_symbols):
+            fw_c_lines = [
+                '/* Auto-generated from local inputs/gpu-firmware/ verified against gpu-firmware.pins.',
+                ' * Private firmware bytes: NEVER commit this file. */',
+                '#include <stdint.h>',
+                '',
+            ]
+            total_fw_bytes = 0
+            for fname in sorted(gpu_fw_symbols):
+                blob = (gpu_fw_dir / fname).read_bytes()
+                got_sha = hashlib.sha256(blob).hexdigest()
+                variants = parsed_pins[fname]
+                require(matches_pin(variants, got_sha, len(blob)),
+                        f'{gpu_fw_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
+                sym = gpu_fw_symbols[fname]
+                gpu_fw_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
+                total_fw_bytes += len(blob)
+                fw_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
+                fw_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
+                fw_c_lines.append(f'const uint8_t {sym}_image[] = {{')
+                for off in range(0, len(blob), 16):
+                    fw_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
+                fw_c_lines.append('};')
+                fw_c_lines.append('__attribute__((used, visibility("hidden")))')
+                fw_c_lines.append(f'const uint64_t {sym}_size = {len(blob)}ULL;')
+                fw_c_lines.append('')
+            fw_c_path = BOARD_OUT / 'Opd2515GpuFirmware.c'
+            write_if_changed(fw_c_path, '\n'.join(fw_c_lines))
+            gpu_fw_obj = BOARD_OUT / 'Opd2515GpuFirmware.o'
+            compile_c(fw_c_path, gpu_fw_obj, ('-mgeneral-regs-only',), werror=True)
+            print(f'OPD2515 GPU Firmware: pinned & linked {len(gpu_fw_pinned)} images ({total_fw_bytes} B)')
+        else:
+            print(f'OPD2515 GPU Firmware: {gpu_fw_dir} incomplete; linking weak empty defaults')
 
-wifi_bdf_pins = board_dir / 'configs/wifi-bdf.pins'
-wifi_bdf_dir = Path(os.environ.get('OPD2515_WIFI_BDF_DIR') or str(repo_root / 'inputs/wifi-bdf'))
-wifi_bdf_symbols = {
-    'bdwlan.elf': 'opd2515_wifi_bdwlan',
-    'regdb.bin': 'opd2515_wifi_regdb',
-}
-wifi_bdf_obj = None
-wifi_bdf_pinned = {}
-if wifi_bdf_pins.is_file():
-    parsed_wb = read_pins(wifi_bdf_pins)
-    require(set(parsed_wb) == set(wifi_bdf_symbols), f'{wifi_bdf_pins}: incomplete wifi bdf pins')
-    if all((wifi_bdf_dir / fn).is_file() for fn in wifi_bdf_symbols):
-        wb_c_lines = [
-            '/* Auto-generated from local inputs/wifi-bdf/ verified against wifi-bdf.pins.',
-            ' * Private ODM BDF/regdb bytes: NEVER commit this file. */',
-            '#include <stdint.h>',
-            '',
-        ]
-        total_wb_bytes = 0
-        for fname in sorted(wifi_bdf_symbols):
-            blob = (wifi_bdf_dir / fname).read_bytes()
-            got_sha = hashlib.sha256(blob).hexdigest()
-            variants = parsed_wb[fname]
-            require(matches_pin(variants, got_sha, len(blob)),
-                    f'{wifi_bdf_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
-            sym = wifi_bdf_symbols[fname]
-            wifi_bdf_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
-            total_wb_bytes += len(blob)
-            wb_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
-            wb_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
-            wb_c_lines.append(f'const uint8_t {sym}_image[] = {{')
-            for off in range(0, len(blob), 16):
-                wb_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
-            wb_c_lines.append('};')
-            wb_c_lines.append('__attribute__((used, visibility("hidden")))')
-            wb_c_lines.append(f'const uint64_t {sym}_size = {len(blob)}ULL;')
-            wb_c_lines.append('')
-        wb_c_path = BOARD_OUT / 'Opd2515WifiBdf.c'
-        write_if_changed(wb_c_path, '\n'.join(wb_c_lines))
-        wifi_bdf_obj = BOARD_OUT / 'Opd2515WifiBdf.o'
-        compile_c(wb_c_path, wifi_bdf_obj, ('-mgeneral-regs-only',), werror=True)
-        print(f'OPD2515 Wi-Fi BDF: pinned & linked {len(wifi_bdf_pinned)} ODM images ({total_wb_bytes} B)')
-    else:
-        print(f'OPD2515 Wi-Fi BDF: {wifi_bdf_dir} incomplete; linking weak empty defaults (modem_a fallback)')
+    wifi_bdf_pins = board_dir / 'configs/wifi-bdf.pins'
+    wifi_bdf_dir = Path(os.environ.get('OPD2515_WIFI_BDF_DIR') or str(repo_root / 'inputs/wifi-bdf'))
+    wifi_bdf_symbols = {
+        'bdwlan.elf': 'opd2515_wifi_bdwlan',
+        'regdb.bin': 'opd2515_wifi_regdb',
+    }
+    wifi_bdf_obj = None
+    wifi_bdf_pinned = {}
+    if wifi_bdf_pins.is_file():
+        parsed_wb = read_pins(wifi_bdf_pins)
+        require(set(parsed_wb) == set(wifi_bdf_symbols), f'{wifi_bdf_pins}: incomplete wifi bdf pins')
+        if all((wifi_bdf_dir / fn).is_file() for fn in wifi_bdf_symbols):
+            wb_c_lines = [
+                '/* Auto-generated from local inputs/wifi-bdf/ verified against wifi-bdf.pins.',
+                ' * Private ODM BDF/regdb bytes: NEVER commit this file. */',
+                '#include <stdint.h>',
+                '',
+            ]
+            total_wb_bytes = 0
+            for fname in sorted(wifi_bdf_symbols):
+                blob = (wifi_bdf_dir / fname).read_bytes()
+                got_sha = hashlib.sha256(blob).hexdigest()
+                variants = parsed_wb[fname]
+                require(matches_pin(variants, got_sha, len(blob)),
+                        f'{wifi_bdf_dir / fname}: got {len(blob)} B sha256 {got_sha}, pin expects {describe_pins(variants)}')
+                sym = wifi_bdf_symbols[fname]
+                wifi_bdf_pinned[fname] = {'bytes': len(blob), 'sha256': got_sha}
+                total_wb_bytes += len(blob)
+                wb_c_lines.append(f'/* {fname}: {len(blob)} bytes */')
+                wb_c_lines.append('__attribute__((section("__DATA_CONST,__const"), used, visibility("hidden")))')
+                wb_c_lines.append(f'const uint8_t {sym}_image[] = {{')
+                for off in range(0, len(blob), 16):
+                    wb_c_lines.append('    ' + ', '.join(f'0x{b:02x}' for b in blob[off:off + 16]) + ',')
+                wb_c_lines.append('};')
+                wb_c_lines.append('__attribute__((used, visibility("hidden")))')
+                wb_c_lines.append(f'const uint64_t {sym}_size = {len(blob)}ULL;')
+                wb_c_lines.append('')
+            wb_c_path = BOARD_OUT / 'Opd2515WifiBdf.c'
+            write_if_changed(wb_c_path, '\n'.join(wb_c_lines))
+            wifi_bdf_obj = BOARD_OUT / 'Opd2515WifiBdf.o'
+            compile_c(wb_c_path, wifi_bdf_obj, ('-mgeneral-regs-only',), werror=True)
+            print(f'OPD2515 Wi-Fi BDF: pinned & linked {len(wifi_bdf_pinned)} ODM images ({total_wb_bytes} B)')
+        else:
+            print(f'OPD2515 Wi-Fi BDF: {wifi_bdf_dir} incomplete; linking weak empty defaults (modem_a fallback)')
+
+else:
+    # 24A446 slot 256 lacks the IOReturn createPorts prototype and reviewed port offsets.
+    gpu_fw_pinned = {}
 
 # 5. RootPolicies bundle (VROOTB01) + owner RSA-3072 anchor
 policies_dir = ROOT / f'build/verified-root-{BUILD}'
-selected = [name for name in ('OS', 'SystemOS', 'App') if (policies_dir / name / 'manifest.header.bin').is_file()]
-require(selected == ['OS', 'SystemOS', 'App'],
-        f'Expected OS, SystemOS, App policies in {policies_dir}; run scripts/make-root-policies.py first (found {selected})')
+policy_names = ['OS', 'SystemOS', 'App'] if MACOS else ['OS', 'SystemOS']
+selected = [name for name in policy_names if (policies_dir / name / 'manifest.header.bin').is_file()]
+require(selected == policy_names,
+        f'Expected {", ".join(policy_names)} policies in {policies_dir}; run scripts/make-root-policies.py first (found {selected})')
 
 key = (policies_dir / selected[0] / 'trusted-key.bin').read_bytes()
 require(len(key) == 395 and all((policies_dir / n / 'trusted-key.bin').read_bytes() == key for n in selected),
@@ -2973,9 +3039,10 @@ stor_src = (ROOT / 'refer/IOStorageFamily').resolve()
 stor_commit = os.environ.get('UNIXNU_IOSTORAGEFAMILY_COMMIT', '7edb88fbae296fb7c8ce2f64e115e116e566d51c')
 stor_headers.prepare(stor_src, stor_commit, STOR_OUT / 'headers')
 
-osx_hdr = STOR_OUT / 'macos-target.h'
-write_if_changed(osx_hdr, '/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
-                          '#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
+if MACOS:
+    osx_hdr = STOR_OUT / 'macos-target.h'
+    write_if_changed(osx_hdr, '/* Generated: macOS IOStorageFamily ABI on iOS-triple kernel. */\n'
+                              '#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
 
 base_cpp = STOR_OUT / 'IOBlockStorageDevice.cpp'
 orig_base = (stor_src / 'IOBlockStorageDevice.cpp').read_text()
@@ -2997,7 +3064,7 @@ stor_flags = (
     '-DNATIVE_VERIFIED_BLOCK=1',
     '-DNATIVE_VERIFIED_BLOCK_MULTI_POLICY=1',
     '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',
-    '-include', str(osx_hdr),
+    *(('-include', str(osx_hdr)) if MACOS else ()),
     '-mgeneral-regs-only',
 )
 
@@ -3147,7 +3214,8 @@ assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(40
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
 compile_cpp(ram_block_src, STOR_OUT / 'NativeRamBlock.o',
-            stor_flags + ('-I', str(ROOT / 'drivers/RamBlock')), werror=True)
+            stor_flags + ('-I', str(ROOT / 'drivers/RamBlock')) +
+            (('-DRAMBLOCK_REQUIRE_PROVIDERS=1',) if IPADOS else ()), werror=True)
 ram_block_late = STOR_OUT / 'NativeRamBlock.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeRamBlock.cpp',
@@ -3180,65 +3248,79 @@ objects = [
     AES_OUT / 'aes-bindings.o',
     AES_OUT / 'aes-addresses.o',
     AES_OUT / 'SoftwareAesProbe.o',
-    eth_late,
-    usbnet_late,
-    ETH_OUT / 'eth-bindings.o',
-    ETH_OUT / 'eth-addresses.o',
-    BOARD_OUT / 'Opd2515GpuProbe.o',
-    agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
+    *([
+        eth_late,
+        usbnet_late,
+        ETH_OUT / 'eth-bindings.o',
+        ETH_OUT / 'eth-addresses.o',
+        BOARD_OUT / 'Opd2515GpuProbe.o',
+        agx_accel_late, BOARD_OUT / 'surf-bindings.o', BOARD_OUT / 'surf-addresses.o',
+    ] if MACOS else []),
     BOARD_OUT / 'Opd2515CrashDump.o',
     BOARD_OUT / 'Opd2515DpuProbe.o',
     BOARD_OUT / 'Opd2515HwSurvey.o',
     BOARD_OUT / 'Opd2515Buttons.o',
     BOARD_OUT / 'Opd2515Rtc.o',
-    BOARD_OUT / 'Opd2515FastChg.o',
-    BOARD_OUT / 'Opd2515PenChg.o',
+    *([
+        BOARD_OUT / 'Opd2515FastChg.o',
+        BOARD_OUT / 'Opd2515PenChg.o',
+    ] if MACOS else []),
     BOARD_OUT / 'Opd2515Usb.o',
-    BOARD_OUT / 'Opd2515Dp.o',
+    *([BOARD_OUT / 'Opd2515Dp.o'] if MACOS else []),
     BOARD_OUT / 'Opd2515Lpm.o',
     BOARD_OUT / 'Opd2515Dog.o',
     BOARD_OUT / 'Opd2515BootGuard.o',
-    BOARD_OUT / 'Opd2515Sleep.o',
-    BOARD_OUT / 'Opd2515PcieIdle.o',
+    *([
+        BOARD_OUT / 'Opd2515Sleep.o',
+        BOARD_OUT / 'Opd2515PcieIdle.o',
+    ] if MACOS else []),
     BOARD_OUT / 'Opd2515DispCold.o',
     BOARD_OUT / 'Opd2515UfsPark.o',
     BOARD_OUT / 'Opd2515PmicIrq.o',
-    BOARD_OUT / 'Opd2515Flash.o',
-    BOARD_OUT / 'Opd2515Camera.o',
-    camera_svc_late,
-    smc_late,
-    *qcom_objs,
-    BOARD_OUT / 'Opd2515Firmware.o',
-    BOARD_OUT / 'Opd2515Rproc.o',
-    BOARD_OUT / 'Opd2515Stage6.o',
-    BOARD_OUT / 'Opd2515Wifi.o',
-    BOARD_OUT / 'Opd2515WifiNet.o',
-    BOARD_OUT / 'Opd2515WifiAwdl.o',
-    BOARD_OUT / 'Opd2515BtService.o',
-    BOARD_OUT / 'Opd2515Bluetooth.o',
+    *([
+        BOARD_OUT / 'Opd2515Flash.o',
+        BOARD_OUT / 'Opd2515Camera.o',
+        camera_svc_late,
+        smc_late,
+        *qcom_objs,
+        BOARD_OUT / 'Opd2515Firmware.o',
+        BOARD_OUT / 'Opd2515Rproc.o',
+        BOARD_OUT / 'Opd2515Stage6.o',
+        BOARD_OUT / 'Opd2515Wifi.o',
+        BOARD_OUT / 'Opd2515WifiNet.o',
+        BOARD_OUT / 'Opd2515WifiAwdl.o',
+        BOARD_OUT / 'Opd2515BtService.o',
+        BOARD_OUT / 'Opd2515Bluetooth.o',
+    ] if MACOS else []),
     bl_late, BOARD_OUT / 'bl-bindings.o', BOARD_OUT / 'bl-addresses.o',
-    battery_late,
-    BOARD_OUT / 'Opd2515ThermalPower.o',
+    *([
+        battery_late,
+        BOARD_OUT / 'Opd2515ThermalPower.o',
+    ] if MACOS else []),
     BOARD_OUT / 'Opd2515HwMon.o',
-    BOARD_OUT / 'Opd2515VfsFw.o',
-    BOARD_OUT / 'Opd2515VideoProbe.o',
-    BOARD_OUT / 'Opd2515Sensors.o',
-    *smmu4k_objs,
-    *iris_objs,
-    BOARD_OUT / 'iris_IrisMedia.o',
-    BOARD_OUT / 'iris_VtHost.o',
-    vt_paravirt_late,
-    audio_dev_late,
+    *([
+        BOARD_OUT / 'Opd2515VfsFw.o',
+        BOARD_OUT / 'Opd2515VideoProbe.o',
+        BOARD_OUT / 'Opd2515Sensors.o',
+        *smmu4k_objs,
+        *iris_objs,
+        BOARD_OUT / 'iris_IrisMedia.o',
+        BOARD_OUT / 'iris_VtHost.o',
+        vt_paravirt_late,
+        audio_dev_late,
+    ] if MACOS else []),
     BOARD_OUT / 'GeniSpi.o',
     BOARD_OUT / 'Opd2515TouchProbe.o',
     touch_hid_late,
     HID_OUT / 'hid-bindings.o',
     HID_OUT / 'hid-addresses.o',
-    xhci_late,
-    XHCI_OUT / 'xhci-bindings.o',
-    XHCI_OUT / 'xhci-addresses.o',
-    *([gpu_fw_obj] if gpu_fw_obj is not None else []),
-    *([wifi_bdf_obj] if wifi_bdf_obj is not None else []),
+    *([
+        xhci_late,
+        XHCI_OUT / 'xhci-bindings.o',
+        XHCI_OUT / 'xhci-addresses.o',
+        *([gpu_fw_obj] if gpu_fw_obj is not None else []),
+        *([wifi_bdf_obj] if wifi_bdf_obj is not None else []),
+    ] if MACOS else [BOARD_OUT / 'Opd2515IpadosStubs.o']),
     base_late,
     ufs_storage_late,
     STOR_OUT / 'Opd2515RootPolicies.o',
@@ -3280,7 +3362,15 @@ def audit_driver_objects(objs):
 
 
 audit_driver_objects(objects)
-run(['xcrun', 'ar', 'rcs', archive, *objects])
+if MACOS:
+    run(['xcrun', 'ar', 'rcs', archive, *objects])
+else:
+    # ar rcs retains obsolete members when updating an existing archive.
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        staged_archive = Path(tmp) / archive.name
+        run(['xcrun', 'ar', 'rcs', staged_archive, *objects])
+        staged_archive.replace(archive)
 
 sources = [
     ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp',
@@ -3305,82 +3395,90 @@ sources = [
     KITS / 'Opd2515FbSnapProto.h',
     keystore_probe,
     aes_probe,
-    eth_src,
-    usbnet_src,
-    gpu_probe_src,
-    agx_accel_src,
+    *([eth_src, usbnet_src, gpu_probe_src, agx_accel_src] if MACOS else [
+        stub_src, BL_ABI_PATH, rtc_src, usb_src, lpm_src, dog_src, bootguard_src, disp_cold_src,
+        ufs_park_src, pmic_irq_src,
+    ]),
     crash_dump_src,
     dpu_probe_src,
     hw_survey_src,
     buttons_src,
     KITS / 'Opd2515ButtonsProto.h',
-    KITS / 'Opd2515BatteryPack.h',
-    KITS / 'Opd2515IdleDisplay.h',
-    KITS / 'Opd2515IdleDisplayProto.h',
-    KITS / 'Opd2515DispIdle.h',
-    KITS / 'Opd2515Dp.h',
-    KITS / 'Opd2515Sensors.h',
-    KITS / 'Opd2515Colour.h',
-    *qcom_srcs,
-    KITS / 'Opd2515FwSlot.h',
-    fw_src,
-    rproc_src,
-    stage6_src,
-    wifi_src,
-    wifi_net_src,
-    wifi_awdl_src,
-    KITS / 'Opd2515Wifi.h',
-    KITS / 'Opd2515WifiRecoveryProto.h',
-    KITS / 'Opd2515WifiProto.h',
-    KITS / 'Opd2515WifiDpProto.h',
-    KITS / 'Opd2515WifiDiagProto.h',
-    KITS / 'Opd2515WifiScan.h',
-    KITS / 'Opd2515Wpa2.h',
-    KITS / 'Opd2515AwdlProto.h',
-    KITS / 'Opd2515WifiAwdlBridge.h',
-    KITS / 'Opd2515WifiAwdlCore.h',
-    KITS / 'Opd2515WifiAwdlIoucRing.h',
-    bt_svc_src,
-    bt_c_src,
-    KITS / 'Opd2515BtProto.h',
-    battery_src,
-    thermal_power_src,
+    *([
+        KITS / 'Opd2515BatteryPack.h',
+            KITS / 'Opd2515IdleDisplay.h',
+            KITS / 'Opd2515IdleDisplayProto.h',
+            KITS / 'Opd2515DispIdle.h',
+            KITS / 'Opd2515Dp.h',
+            KITS / 'Opd2515Sensors.h',
+            KITS / 'Opd2515Colour.h',
+            *qcom_srcs,
+            KITS / 'Opd2515FwSlot.h',
+            fw_src,
+            rproc_src,
+            stage6_src,
+            wifi_src,
+            wifi_net_src,
+            wifi_awdl_src,
+            KITS / 'Opd2515Wifi.h',
+            KITS / 'Opd2515WifiRecoveryProto.h',
+            KITS / 'Opd2515WifiProto.h',
+            KITS / 'Opd2515WifiDpProto.h',
+            KITS / 'Opd2515WifiDiagProto.h',
+            KITS / 'Opd2515WifiScan.h',
+            KITS / 'Opd2515Wpa2.h',
+            KITS / 'Opd2515AwdlProto.h',
+            KITS / 'Opd2515WifiAwdlBridge.h',
+            KITS / 'Opd2515WifiAwdlCore.h',
+            KITS / 'Opd2515WifiAwdlIoucRing.h',
+            bt_svc_src,
+            bt_c_src,
+            KITS / 'Opd2515BtProto.h',
+            battery_src,
+            thermal_power_src,
+    ] if MACOS else []),
     hwmon_src,
     KITS / 'Opd2515HwMon.h',
-    KITS / 'Opd2515Flash.h',
-    KITS / 'Opd2515FlashProto.h',
-    KITS / 'Opd2515Camera.h',
-    KITS / 'Opd2515CameraProto.h',
-    KITS / 'Opd2515CameraSensorTables.h',
-    KITS / 'Opd2515CameraUse.h',
-    flash_src,
-    camera_src,
-    camera_svc_src,
-    smc_src,
-    KITS / 'Opd2515SmcProto.h',
-    KITS / 'Opd2515TelemetryProto.h',
+    *([
+        KITS / 'Opd2515Flash.h',
+            KITS / 'Opd2515FlashProto.h',
+            KITS / 'Opd2515Camera.h',
+            KITS / 'Opd2515CameraProto.h',
+            KITS / 'Opd2515CameraSensorTables.h',
+            KITS / 'Opd2515CameraUse.h',
+            flash_src,
+            camera_src,
+            camera_svc_src,
+            smc_src,
+            KITS / 'Opd2515SmcProto.h',
+            KITS / 'Opd2515TelemetryProto.h',
+    ] if MACOS else []),
     KITS / 'Opd2515Backlight.cpp', KITS / 'Opd2515Backlight.h',
     KITS / 'Opd2515PowerProto.h',
-    audio_dev_src,
-    KITS / 'Opd2515AudioVolume.h',
-    KITS / 'Opd2515Rproc.h',
-    KITS / 'Opd2515WpssProto.h',
-    KITS / 'Opd2515RprocProto.h',
+    *([
+        audio_dev_src,
+            KITS / 'Opd2515AudioVolume.h',
+            KITS / 'Opd2515Rproc.h',
+            KITS / 'Opd2515WpssProto.h',
+            KITS / 'Opd2515RprocProto.h',
+    ] if MACOS else []),
     geni_spi_src,
     touch_probe_src,
     touch_hid_src,
     HID_ABI_PATH,
-    gpu_regs_hdr,
-    *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
-    *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),
-    repo_root / 'scripts/firmware_pins.py',
+    *([
+        gpu_regs_hdr,
+            *([gpu_fw_pins] if gpu_fw_pins.is_file() else []),
+            *([wifi_bdf_pins] if wifi_bdf_pins.is_file() else []),
+            repo_root / 'scripts/firmware_pins.py',
+    ] if MACOS else []),
     ufs_storage_src,
     root_policies_src,
     root_windows_src,
     KITS / 'VrootTableCache.h',
     ABI_PATH,
     AES_ABI_PATH,
-    ETH_ABI_PATH,
+    *([ETH_ABI_PATH] if MACOS else []),
 ]
 
 

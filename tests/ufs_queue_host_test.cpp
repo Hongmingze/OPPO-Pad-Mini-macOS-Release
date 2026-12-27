@@ -384,9 +384,20 @@ void testSentAgain() {
     }
 }
 
+void testRootPartitionName() {
+    assert(opd_ufs_name_is(opd_ufs_root_part_default(true), "unixnu"));
+    assert(opd_ufs_name_is(opd_ufs_root_part_default(false), "unixnu_ipados"));
+    assert(!opd_ufs_name_is("unixnu", "unixnu_ipados") && !opd_ufs_name_is("unixnu_esp", "unixnu") && !opd_ufs_name_is(nullptr, "unixnu"));
+    assert(opd_ufs_root_part_allowed(true, "unixnu") && opd_ufs_root_part_allowed(true, "unixnu2") && !opd_ufs_root_part_allowed(true, "unixnu_ipados") && !opd_ufs_root_part_allowed(true, ""));
+    assert(!opd_ufs_root_part_allowed(false, "unixnu") && opd_ufs_root_part_allowed(false, "unixnu_ipados") && !opd_ufs_root_part_allowed(false, nullptr));
+    assert(opd_ufs_ranges_overlap(10u, 20u, 20u, 30u) && opd_ufs_ranges_overlap(10u, 40u, 20u, 30u) && opd_ufs_ranges_overlap(22u, 24u, 20u, 30u));
+    assert(!opd_ufs_ranges_overlap(10u, 19u, 20u, 30u) && !opd_ufs_ranges_overlap(31u, 40u, 20u, 30u));
+}
+
 } // namespace
 
 int main() {
+    testRootPartitionName();
     testWhitelistSecurity();
     testEspWriteWindowSecurity();
     testMultiSlotQueueAndOutOfOrderReap();
@@ -394,6 +405,6 @@ int main() {
     testSentAgain();
     testWriteBoosterQueries();
     testScatterListFromPages();
-    std::printf("PASS: ufs_queue_host_test (7/7 suites: scatter list from pages, write booster queries, what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
+    std::printf("PASS: ufs_queue_host_test (8/8 suites: name of the root partition, scatter list from pages, write booster queries, what is sent again, per-slot whitelist, p17 ESP window/GPT0700/FAT32/lease boundaries, 32-slot OOO reap/timeout, QD=1 fallback + ASan/UBSan)\n");
     return 0;
 }

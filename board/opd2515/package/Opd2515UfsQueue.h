@@ -424,6 +424,33 @@ static inline bool opd_ufs_send_again(bool read, bool write, uint8_t scsi_op, bo
     return answered || (read && turn == 0u);
 }
 
+/* The partition of LUN 0 that holds this system: root images at its start, the Data window from 20 GiB on. macOS and iPadOS have one each.
+   opd2515-root-part=<name> chooses another one. */
+#define OPD_UFS_PART_MACOS   "unixnu"
+#define OPD_UFS_PART_IPADOS  "unixnu_ipados"
+#define OPD_UFS_PART_MAX     37u                            /* 36 characters of a GPT entry, and the end */
+
+static inline const char *opd_ufs_root_part_default(bool macos) {
+    return macos ? OPD_UFS_PART_MACOS : OPD_UFS_PART_IPADOS;
+}
+
+static inline bool opd_ufs_name_is(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+/* Whether a system may use this partition at all: neither ever gets the one of the other, whatever the boot arguments say. */
+static inline bool opd_ufs_root_part_allowed(bool macos, const char *name) {
+    if (!name || !*name) return false;
+    return !opd_ufs_name_is(name, opd_ufs_root_part_default(!macos));
+}
+
+/* first..last and other_first..other_last, both ends included. */
+static inline bool opd_ufs_ranges_overlap(uint64_t first, uint64_t last, uint64_t other_first, uint64_t other_last) {
+    return first <= other_last && other_first <= last;
+}
+
 #ifdef __cplusplus
 }
 #endif

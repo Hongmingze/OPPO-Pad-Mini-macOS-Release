@@ -1,0 +1,18 @@
+{
+ "kernelcache_sha256": "38e6d9fa5f789b8228f4617ef4c6d2a3fd8ab564abdc9b62920f1db53fc1780a",
+ "collection_slide": "0x1f000000000",
+ "vtable": "0xfffffe0007f7e7d8",
+ "instance_size": "0x370",
+ "base_slots": 168,
+ "pure_target": "0xfffffe000b5a7f7c",
+ "build": "24A446",
+ "method": "handlePCCUpdate(int,int)",
+ "method_diversity": "0x652d",
+ "bindings": {
+  "__ZN17AppleARMBacklight10gMetaClassE": "0xfffffe000ba28848",
+  "__ZN17AppleARMBacklight9metaClassE": "0xfffffe0007f7e7b8",
+  "__ZN17AppleARMBacklightC2EPK11OSMetaClass": "0xfffffe00086f8334",
+  "__ZN17AppleARMBacklightD2Ev": "0xfffffe00086f83cc"
+ },
+ "evidence": "com.apple.driver.AppleARMPlatform: the metaclass constructor at 0xfffffe00086f82e0 names AppleARMBacklight with size 0x370; the constructor at 0xfffffe00086f8334 stores the vtable, whose entries 0 and 1 (0x3771, 0x56b7) are the destructors behind 0xfffffe00086f83cc and whose entry 168 is the only one added to IOService"
+}

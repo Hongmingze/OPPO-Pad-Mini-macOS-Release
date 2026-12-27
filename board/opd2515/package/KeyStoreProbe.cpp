@@ -29,6 +29,7 @@ extern "C" {
 //   opd-gpu-restart  a GPU that stands still for 6 s is restarted; only the program that caused it loses its work.
 //   opd-dispidle     a still picture: the panel at 60 Hz and ten transfers a second. A touch or movement brings the full rate back at once.
 //   opd-quiet        idle pollers share one 16 ms grid.
+#if !OPD2515_IPADOS
 char PE_builtin_boot_args[] =
     "vmm-hide=bluetoothd,BlueTool,sharingd,rapportd,wifip2pd,"
     "adid,fairplayd,fairplaydeviceidentityd,akd,apsd,identityservicesd,imagent,"
@@ -38,6 +39,11 @@ char PE_builtin_boot_args[] =
     "iPhone+Mirroring "
     "osver-cap=Skydive,SkydiveHelper,SkyComputerUseService,SkyComputerUseClient,CUALockScreenGuardian"
     " platform-sleep=1 opd-gpu-restart=1 opd-dispidle=1 opd-quiet=1";
+#else
+// iPadOS 27: the Home Screen, MobileGestalt and Settings read kern.hv_vmm_present as 0; AMFI keeps /defaults/vmm-present = 1. None of the macOS
+// switches: sleep, GPU and the idle display rate are off in the first stages.
+char PE_builtin_boot_args[] = "vmm-hide=SpringBoard,MobileGestaltHelper,Preferences";
+#endif
 
 volatile uint32_t native_keyevents_stage;
 volatile uint32_t native_keyevents_refused_opens;

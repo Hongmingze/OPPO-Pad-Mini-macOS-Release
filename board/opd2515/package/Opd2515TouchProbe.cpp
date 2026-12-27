@@ -699,7 +699,11 @@ struct GoodixSession {
 static uint32_t gPerfScratch[opd2515_touch::TouchPerfRing::kCap] = {};
 static volatile uint32_t gPalmRejectEnable = 1u; // Stage 1/2: 32x48 capacitive palm rejection
 static volatile uint32_t gPalmRejects      = 0u;
+#if OPD2515_IPADOS
+static volatile uint32_t gEdgeMarginPx     = 0u;  // off: the band holds back the very contacts that start system edge gestures
+#else
 static volatile uint32_t gEdgeMarginPx     = 56u; // logical L/R bezel guard band (~4.0 mm; corners exempt; 0=off)
+#endif
 static volatile uint32_t gRecordFramesLeft = 0u;  // `touch record [N]` live HBP frame dumper
 static volatile uint32_t gTargetPeriodUs   = 8333u; // 120.0 Hz OLED-locked cadence (hot-tunable via `touch hz`)
 

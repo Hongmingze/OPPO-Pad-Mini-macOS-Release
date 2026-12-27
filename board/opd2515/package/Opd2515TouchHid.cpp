@@ -42,6 +42,9 @@
 #include "Opd2515KbdProto.h"
 #include "Opd2515Sensors.h"
 #include "Opd2515StylusProto.h"
+#if OPD2515_IPADOS
+#include "Opd2515EdgeTipHook.h"
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -112,6 +115,13 @@ const uint8_t kTouchDescriptor[] = {
     OPD2515_FINGER_SLOT_DESC
     OPD2515_FINGER_SLOT_DESC
     OPD2515_FINGER_SLOT_DESC
+#if OPD2515_IPADOS
+    OPD2515_FINGER_SLOT_DESC
+    OPD2515_FINGER_SLOT_DESC
+    OPD2515_FINGER_SLOT_DESC
+    OPD2515_FINGER_SLOT_DESC
+    OPD2515_FINGER_SLOT_DESC
+#endif
     0x05, 0x0d,             //   Usage Page (Digitizers)
     0x09, 0x56,             //   Usage (Relative Scan Time)
     0x66, 0x01, 0x10,       //   Unit (Seconds)
@@ -126,6 +136,16 @@ const uint8_t kTouchDescriptor[] = {
     0x09, 0x55,             //   Usage (Contact Count Maximum)
     0xb1, 0x02,             //   Feature (Data, Var, Abs)
     0xc0,                   // End Collection
+#if OPD2515_IPADOS
+    // Never reported. iPadOS 27 has no IOHIDEventDriver personality for a bare touch screen; the one
+    // that takes it ("Peppy Touch Display") matches Transport=FIFO plus a Consumer Control usage pair.
+    0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, // Consumer / Consumer Control, Application
+    0x85, kConsumerReportId,
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01,
+    0x09, 0x40, 0x81, 0x02,             //   Menu
+    0x95, 0x07, 0x81, 0x03,             //   Padding
+    0xc0,
+#endif
 };
 
 // Generic Desktop / Mouse with Absolute X (0..1679) & Y (0..2519) + 3 Buttons.
@@ -174,6 +194,7 @@ const uint8_t kAbsMouseDescriptor[] = {
 // Standard USB HID Boot Keyboard (Report ID 3) + Consumer Control (Report ID 4).
 __attribute__((section("__DATA_CONST,__const")))
 const uint8_t kKeyboardDescriptor[] = {
+#if !OPD2515_IPADOS         // a hardware keyboard would keep iPadOS from showing its on-screen one
     // Collection 1: Generic Desktop / Keyboard
     0x05, 0x01,             // Usage Page (Generic Desktop)
     0x09, 0x06,             // Usage (Keyboard)
@@ -208,6 +229,7 @@ const uint8_t kKeyboardDescriptor[] = {
     0x2a, 0xff, 0x00,       //   Usage Maximum (255)
     0x81, 0x00,             //   Input (Data, Array) - 6 Keycodes
     0xc0,                   // End Collection
+#endif
 
     // Collection 2: Consumer Control
     0x05, 0x0c,             // Usage Page (Consumer)
@@ -288,6 +310,9 @@ IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
         if (!entry) continue;
         if (entry->metaCast("IOHIDEventDriver") || entry->metaCast("IOHIDEventService")) {
             found = entry;
+#if OPD2515_IPADOS
+            found->retain();    // the vtable of this object is exchanged: it has to stay while that happens; every caller releases it
+#endif
             break;
         }
         if ((found = findEventDriver(entry, depth - 1)) != nullptr) break;
@@ -298,7 +323,7 @@ IORegistryEntry *findEventDriver(IORegistryEntry *parent, unsigned depth) {
 
 static char gDisplayUuid[37] = {};
 static char gMatchedDriverName[64] = "(none)";
-static volatile uint32_t gActiveMode = 2; // default 2=mouse (overridden by boot-arg touchmode=1); 1=touch, 3=both, 4=trackpad
+static volatile uint32_t gActiveMode = OPD2515_IPADOS ? 1 : 2; // default 2=mouse (overridden by boot-arg touchmode=1); 1=touch, 3=both, 4=trackpad
 static volatile uint32_t gModeSeq = 1;    // increments on every mode change (4f toggle, serial, HID setReport)
 static volatile uint32_t gActionSeq = 0;  // increments on system gesture actions forwarded to userland (ShowDesktop/Launchpad)
 static volatile uint32_t gSmartZoomed = 0;
@@ -378,6 +403,9 @@ void eventDriverGuardThread(void *ctx, wait_result_t) {
     unsigned stopAt = 120000;
     for (unsigned ms = 0; ms < stopAt; ms += 100) {
         if (IORegistryEntry *drv = findEventDriver(g->dev, 4)) {
+#if OPD2515_IPADOS
+            if (g->setMatched) opd2515_edge::install(drv);
+#endif
             if (g->setMatched) __atomic_store_n(&gDriverMatched, 1u, __ATOMIC_RELEASE);
             if (!hasExpectedDisplayProps(drv, g->usage)) {
                 propagateDisplayProps(drv, g->usage);
@@ -394,6 +422,9 @@ void eventDriverGuardThread(void *ctx, wait_result_t) {
             if (stopAt == 120000 && svc && (svc->getState() & kIOServiceRegisteredState) && ms + 5000 < stopAt) {
                 stopAt = ms + 5000;
             }
+#if OPD2515_IPADOS
+            drv->release();
+#endif
         }
         IOSleep(100);
     }
@@ -591,7 +622,7 @@ public:
     }
 
     void sendKeyReport(uint8_t mods, uint8_t usage) {
-        if (!gate || stopping || kind != kDevKeyboard) return;
+        if (OPD2515_IPADOS || !gate || stopping || kind != kDevKeyboard) return; // no key report in its descriptor
         uint8_t report[kKbdReportLen] = {
             kKbdReportId, mods, 0, usage, 0, 0, 0, 0, 0
         };
@@ -600,7 +631,7 @@ public:
     }
 
     void sendKeyReport6(uint8_t mods, const uint8_t keys[opd2515_kbd::kKbdMaxKeys]) {
-        if (!gate || stopping || kind != kDevKeyboard) return;
+        if (OPD2515_IPADOS || !gate || stopping || kind != kDevKeyboard) return; // no key report in its descriptor
         uint8_t report[kKbdReportLen] = {
             kKbdReportId, mods, 0,
             static_cast<uint8_t>(keys ? keys[0] : 0u), static_cast<uint8_t>(keys ? keys[1] : 0u), static_cast<uint8_t>(keys ? keys[2] : 0u),
@@ -621,6 +652,11 @@ public:
             static_cast<uint8_t>((usage >> 8) & 0xffu),
         };
         gate->runAction(&Opd2515TouchHid::submitAction, report, reinterpret_cast<void *>(uintptr_t(kConsumerReportLen)));
+#if OPD2515_IPADOS
+        const uint64_t now = mach_absolute_time();
+        __atomic_store_n(&opd2515_ui_hid_abs, now, __ATOMIC_RELEASE);
+        opd2515_gov_wake_on_input(now);
+#endif
     }
 
     void sendStylusReport(const uint8_t report[kStylusReportLen], uint64_t captureAbs = 0ULL) {
@@ -638,13 +674,16 @@ public:
 
     IOWorkLoop *getWorkLoop() const override { return inputLoop; }
     OSString *newTransportString() const override {
+#if OPD2515_IPADOS
+        if (kind == kDevTouch || kind == kDevKeyboard) return OSString::withCString("FIFO"); // see kTouchDescriptor
+#endif
         return OSString::withCString(kind == kDevKeyboard ? "USB" : "SPI");
     }
     OSString *newManufacturerString() const override {
         return OSString::withCString(kind == kDevKeyboard ? "OPD2515" : "Goodix");
     }
     OSString *newProductString() const override {
-        if (kind == kDevKeyboard) return OSString::withCString("OPD2515 Virtual Keyboard");
+        if (kind == kDevKeyboard) return OSString::withCString(OPD2515_IPADOS ? "OPD2515 Buttons" : "OPD2515 Virtual Keyboard");
         if (kind == kDevMouse)    return OSString::withCString("OPD2515 GT9966 AbsPointer");
         if (kind == kDevTrackpad) return OSString::withCString("OPD2515 GT9966 VirtualTrackpad");
         if (kind == kDevControl)  return OSString::withCString("OPD2515 Touch Control");
@@ -808,7 +847,12 @@ public:
         inputReport = IOBufferMemoryDescriptor::withCapacity(cap, kIODirectionNone);
         if (!inputReport) return false;
 
+#if OPD2515_IPADOS
+        setProperty("HIDDefaultBehavior", "");
+        if (kind == kDevKeyboard) setProperty("Built-In", kOSBooleanTrue);
+#else
         setProperty("HIDDefaultBehavior", kOSBooleanTrue);
+#endif
         if (kind == kDevTouch || kind == kDevStylus) {
             if (gDisplayUuid[0] == '\0') computeDisplayUuid(gDisplayUuid);
             setProperty("Built-In", kOSBooleanTrue);
@@ -1657,6 +1701,13 @@ static void dispatchTouchFrameInternal(uint32_t count, const int32_t *xs, const 
                                        uint32_t cancelMask = 0u) {
     const uint32_t mode = __atomic_load_n(&gActiveMode, __ATOMIC_ACQUIRE);
     if (!__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) return;
+#if OPD2515_IPADOS
+    // iPadOS recognises its own gestures; the engine below takes three and four finger ones for macOS.
+    if (Opd2515TouchHid *t = __atomic_load_n(&gTouchDev, __ATOMIC_ACQUIRE)) {
+        t->sendTouchFrame(count, xs, ys, ids, ws, captureAbs, ew, eh, cancelMask);
+    }
+    return;
+#endif
     syncGestureConfigIfNeeded();
 
     if (mode == opd2515_touch::kModeTrackpad) {
@@ -1841,7 +1892,7 @@ void hidStartThread(void *, wait_result_t) {
     gAppliedCfgSeq = __atomic_load_n(&gCfgSeq, __ATOMIC_ACQUIRE);
 
     uint32_t bootMode = 0;
-    if (PE_parse_boot_argn("touchmode", &bootMode, sizeof(bootMode)) &&
+    if (!OPD2515_IPADOS && PE_parse_boot_argn("touchmode", &bootMode, sizeof(bootMode)) &&
         bootMode >= 1u && bootMode <= 4u) {
         __atomic_store_n(&gActiveMode, bootMode, __ATOMIC_RELEASE);
         IOLog("OPD2515-HID: boot-arg touchmode=%u active\n", bootMode);
@@ -1850,21 +1901,25 @@ void hidStartThread(void *, wait_result_t) {
     if (Opd2515TouchHid *dev = spawnDevice(kDevTouch)) {
         __atomic_store_n(&gTouchDev, dev, __ATOMIC_RELEASE);
     }
+#if !OPD2515_IPADOS   // a pointer device makes iPadOS draw a cursor
     if (Opd2515TouchHid *mdev = spawnDevice(kDevMouse)) {
         __atomic_store_n(&gMouseDev, mdev, __ATOMIC_RELEASE);
     }
     if (Opd2515TouchHid *tpdev = spawnDevice(kDevTrackpad)) {
         __atomic_store_n(&gTrackpadDev, tpdev, __ATOMIC_RELEASE);
     }
+#endif
     if (Opd2515TouchHid *cdev = spawnDevice(kDevControl)) {
         __atomic_store_n(&gCtrlDev, cdev, __ATOMIC_RELEASE);
     }
     if (Opd2515TouchHid *kdev = spawnDevice(kDevKeyboard)) {
         __atomic_store_n(&gKbdDev, kdev, __ATOMIC_RELEASE);
     }
+#if !OPD2515_IPADOS   // not matched by iPadOS as it is; the pen still reaches it as a mirrored touch
     if (Opd2515TouchHid *sdev = spawnDevice(kDevStylus)) {
         __atomic_store_n(&gStylusDev, sdev, __ATOMIC_RELEASE);
     }
+#endif
     thread_t kth = nullptr;
     if (kernel_thread_start(kbdWorkerThread, nullptr, &kth) == KERN_SUCCESS) {
         thread_deallocate(kth);
@@ -2259,6 +2314,9 @@ void opd2515_kbd_send_wake(void) {
 
 void opd2515_touch_hid_set_mode(uint32_t mode) {
     if (mode < 1 || mode > 4) mode = 1;
+#if OPD2515_IPADOS
+    mode = 1;
+#endif
     applyModeChangeInternal(mode, "serial");
     if ((mode & 2u) != 0 && !__atomic_load_n(&gMouseDev, __ATOMIC_ACQUIRE)) {
         if (__atomic_exchange_n(&gMouseSpawning, 1u, __ATOMIC_ACQ_REL) == 0) {
@@ -2344,6 +2402,9 @@ void opd2515_touch_hid_print_status(void) {
         if (IORegistryEntry *liveDrv = findEventDriver(t, 4)) {
             strlcpy(gMatchedDriverName, liveDrv->getMetaClass()->getClassName(), sizeof(gMatchedDriverName));
             drvName = gMatchedDriverName;
+#if OPD2515_IPADOS
+            liveDrv->release();
+#endif
         } else if (__atomic_load_n(&gDriverMatched, __ATOMIC_ACQUIRE)) {
             drvName = "(detached)";
         }
@@ -2392,6 +2453,9 @@ void opd2515_touch_hid_sync_uuid(void) {
         propagateDisplayProps(drv);
         strlcpy(gMatchedDriverName, drv->getMetaClass()->getClassName(), sizeof(gMatchedDriverName));
         sm8845_usbcon_printf("\r\n[hid] synced displayUUID=%s to %s\r\n", gDisplayUuid, gMatchedDriverName);
+#if OPD2515_IPADOS
+        drv->release();
+#endif
     } else {
         sm8845_usbcon_printf("\r\n[hid] no event driver under touchDev yet\r\n");
     }

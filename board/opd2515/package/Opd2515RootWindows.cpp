@@ -32,6 +32,13 @@
 #include "VerifiedBlockPolicy.h"
 #include "VrootTableCache.h"
 #include "Opd2515DiskWorkers.h"
+#include "Opd2515UfsQueue.h"
+
+#if OPD2515_IPADOS
+static constexpr bool kForMacOS = false;
+#else
+static constexpr bool kForMacOS = true;
+#endif
 
 extern "C" {
 int sm8845_ufs_read_blocks(uint64_t lba, uint32_t count, void *dst);
@@ -1013,8 +1020,17 @@ unsigned opd2515_root_windows_start(IOService *provider, uint64_t lunBlocks, uin
         return 0;
     }
 
-    char partName[36] = "unixnu";
-    PE_parse_boot_argn("opd2515-root-part", partName, sizeof(partName));
+    // The driver that writes (XNU patch 0084) takes the same name from the same function.
+    char partName[OPD_UFS_PART_MAX] = {};
+    if (!PE_parse_boot_argn("opd2515-root-part", partName, sizeof(partName)) || !partName[0]) {
+        strlcpy(partName, opd_ufs_root_part_default(kForMacOS), sizeof(partName));
+    }
+    if (!opd_ufs_root_part_allowed(kForMacOS, partName)) {
+        IOLog("OPD2515-RootWindows: REFUSED: '%s' belongs to the other system\n", partName);
+        sm8845_usbcon_printf("[root] REFUSED: partition '%s' belongs to the other system (this one uses '%s')\r\n", partName,
+                             opd_ufs_root_part_default(kForMacOS));
+        return 0;
+    }
 
     PartitionSpan part = {};
     if (!findLun0Partition(lunBlocks, partName, &part)) {

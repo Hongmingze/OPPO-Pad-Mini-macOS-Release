@@ -60,20 +60,35 @@ class UfsDriverSimTests(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, cls.dir, True)
         assemble(cls.dir)
         cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
-        cls.exe = cls.dir / "sim"
-        r = subprocess.run([cc, "-std=gnu11", "-w", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-pthread",
-                            "-I", str(cls.dir), "-I", str(cls.dir / "bsd/dev"), str(SIM), "-o", str(cls.exe)], capture_output=True, text=True)
-        if r.returncode:
-            raise AssertionError(r.stderr)
+        cls.exe, cls.ipados = cls.dir / "sim", cls.dir / "sim-ipados"
+        for exe, target in ((cls.exe, ("-DXNU_TARGET_OS_OSX=1",)), (cls.ipados, ("-DXNU_TARGET_OS_IOS=1",))):       # as makedefs/MakeInc.def of XNU does it
+            r = subprocess.run([cc, "-std=gnu11", "-w", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-pthread", *target,
+                                "-I", str(cls.dir), "-I", str(cls.dir / "bsd/dev"), str(SIM), "-o", str(exe)], capture_output=True, text=True)
+            if r.returncode:
+                raise AssertionError(r.stderr)
 
-    def run_sim(self, *args: str, log: bool = False) -> str:
+    def run_sim(self, *args: str, log: bool = False, exe: Path | None = None) -> str:
         env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0", **({"UFS_SIM_LOG": "1"} if log else {})}
-        r = subprocess.run([str(self.exe), *args], capture_output=True, text=True, env=env, timeout=180)
+        r = subprocess.run([str(exe or self.exe), *args], capture_output=True, text=True, env=env, timeout=180)
         self.assertEqual(r.returncode, 0, f"{' '.join(args)}\n{r.stderr[-3000:]}")
         return r.stderr
 
     def test_kernel_and_package_have_the_same_header(self) -> None:
         self.assertEqual((self.dir / "bsd/dev" / FILES[1]).read_bytes(), (PKG / "Opd2515UfsQueue.h").read_bytes())
+
+    def test_macos_writes_its_own_partition_as_before(self) -> None:
+        self.run_sim("window")
+        self.run_sim("window", "part:other", "root:other")
+        self.run_sim("window", "part:unixnu_ipados", "refused")
+        self.run_sim("window", "part:unixnu_ipados", "root:unixnu_ipados", "refused")      # not even when it is told to
+
+    def test_ipados_never_writes_the_partition_of_macos(self) -> None:
+        self.run_sim("window", "part:unixnu_ipados", exe=self.ipados)
+        self.run_sim("window", "part:other", "root:other", exe=self.ipados)
+        self.run_sim("window", "part:unixnu", "refused", exe=self.ipados)
+        log = self.run_sim("window", "part:unixnu", "root:unixnu", "refused", exe=self.ipados, log=True)
+        self.assertIn("REFUSED: 'unixnu' belongs to the other system", log)
+        self.run_sim("window", "part:unixnu_ipados", "macos-around", "refused", exe=self.ipados)    # a broken table: both at the same place
 
     def test_data_is_what_was_written(self) -> None:
         self.run_sim("plain")

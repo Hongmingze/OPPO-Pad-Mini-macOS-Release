@@ -323,5 +323,14 @@ int opd2515HwUsbconCmd(const char *line) {
 }  // namespace
 
 extern "C" void opd2515_hw_survey_init(void) {
+#if OPD2515_IPADOS
+    // Decides whether a kernel with 16 KiB pages, as Apple builds iPadOS, is possible on this SoC at all.
+    uint64_t mmfr0 = 0;
+    __asm__ volatile("mrs %0, ID_AA64MMFR0_EL1" : "=r"(mmfr0));
+    const unsigned g4 = (mmfr0 >> 28) & 0xfu, g16 = (mmfr0 >> 20) & 0xfu, g64 = (mmfr0 >> 24) & 0xfu;
+    IOLog("OPD2515-HW: ID_AA64MMFR0_EL1=0x%016llx pages: 4K=%s 16K=%s 64K=%s PARange=%u\n", mmfr0,
+          g4 != 0xfu ? "yes" : "no", g16 != 0u ? "yes" : "no", g64 != 0xfu ? "yes" : "no",
+          static_cast<unsigned>(mmfr0 & 0xfu));
+#endif
     sm8845_usbcon_register_cmd(opd2515HwUsbconCmd);
 }
