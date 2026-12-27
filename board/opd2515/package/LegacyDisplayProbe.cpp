@@ -1205,7 +1205,12 @@ void native_legacy_display_late_probe(void) {
         OSSafeReleaseNULL(list);
         for (const OSObject *name : names) if (name) name->release();
     }
-    IOService *surface = matching ? IOService::waitForMatchingService(matching, 5000000000ULL) : nullptr;
+#if OPD2515_IPADOS   // without a display there is no iPadOS: a slow start is no reason to give it up
+    const uint64_t surfaceWaitNs = 120000000000ULL;
+#else
+    const uint64_t surfaceWaitNs = 5000000000ULL;
+#endif
+    IOService *surface = matching ? IOService::waitForMatchingService(matching, surfaceWaitNs) : nullptr;
     native_legacy_surface_found = (surface != nullptr);
     OSSafeReleaseNULL(surface);
     OSSafeReleaseNULL(matching);
@@ -1365,7 +1370,11 @@ void native_legacy_display_late_probe(void) {
         OSSafeReleaseNULL(displayTreeParent);
     }
     native_legacy_stage = 7;
+#if OPD2515_IPADOS   // the destructor of a 24A446 IOMobileFramebufferLegacy that never started ends in a panic: keep the object, and say why there is no picture
+    sm8845_usbcon_printf("[fb] the display was not started: surface=%u video=%u\r\n", native_legacy_surface_found, native_legacy_video_base != 0 ? 1u : 0u);
+#else
     display->release();
+#endif
     native_legacy_released = 1;
     native_legacy_stage = 8;
     native_legacy_display_checkpoint();

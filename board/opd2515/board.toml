@@ -452,6 +452,7 @@ kernel_args = [
   "disable-watchdogd=1",
   "use_contiguous_hint=0",
   "acm_fastsim=1",
+  "cs-lazy=1",
   "offline-mobile-graphics-load=1",
   "offline-mobile-graphics-client=0",
   "offline-legacy-register=1",

@@ -11,6 +11,7 @@ import sys
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / "board/opd2515"
@@ -143,6 +144,19 @@ class IpadosConfigTests(unittest.TestCase):
         for entry in table["functions"]:
             self.assertRegex(entry["original_sha256"], r"^[0-9a-f]{64}$")
             self.assertTrue(entry["evidence"])
+
+    def test_seed_size_fits_what_ram_block_writes(self) -> None:
+        seed = load(ROOT / "scripts/build_ipados_data_seed.py", "ipados_seed_size")
+        self.assertEqual(self.value("data-persist"), "0")
+        self.assertEqual(seed.MEMORY_GIB, 2)
+        with mock.patch.object(sys, "argv", ["x", "build", "no.tgz", "no.dbr", "--gib", "3"]), self.assertRaisesRegex(SystemExit, "at most 2 GiB"):
+            seed.main()
+
+    def test_signatures_are_checked_page_by_page(self) -> None:
+        """cs-lazy=1 does nothing without its patch: launchd would wait for 6 GB of the shared cache at every start."""
+        self.assertEqual(self.value("cs-lazy"), "1")
+        self.assertIn("ipados/cs-lazy.patch", entries(XNU / "series-ipados"))
+        self.assertIn('cs_native4k_lazy, "cs-lazy"', (XNU / "ipados/cs-lazy.patch").read_text(encoding="utf-8"))
 
     def test_seed_that_would_not_reach_the_home_screen_is_refused(self) -> None:
         seed = load(ROOT / "scripts/build_ipados_data_seed.py", "ipados_seed_prefs")

@@ -32,8 +32,9 @@ ROOT = Path(__file__).resolve().parents[1]
 UNIXNU = ROOT / "work/UniXNU"
 DEFCONFIG = ROOT / "board/opd2515/configs/opd2515_ipados27_defconfig"
 BUILD = "24A446"
-# 20 GiB of the partition are for the system and 1 GiB at its end is kept free, so 18 GiB would fit into a partition of 40 GiB later.
-DEFAULT_GIB = 18
+# The largest disk that RamBlock keeps in memory on its own. A larger one can only be written once it is joined to the UFS store (data-persist=2);
+# with data-persist=0 every write fails with "device is not ready" and the programs that need Data stop one after the other.
+MEMORY_GIB = 2
 SKIP = {"staged_system_apps"}       # apps that wait to be installed: large, and not needed for a start
 
 
@@ -161,6 +162,32 @@ def expand(packed, blob: bytes, raw: Path) -> int:
     return logical
 
 
+SMALLER = """
+import subprocess, sys
+from pathlib import Path
+def start(path, arguments, run):
+    text = Path(path).read_text()
+    if text.count("if not 3 <= ") != 1: raise SystemExit(f"{path}: another version, look at its smallest size")
+    sys.argv = [str(path), *arguments]
+    sys.path.insert(0, str(Path(path).parent))
+    subprocess.run = run
+    exec(compile(text.replace("if not 3 <= ", "if not 1 <= "), str(path), "exec"), {"__name__": "__main__", "__file__": str(path)})
+original = subprocess.run
+def nested(command, *a, **k):
+    command = [str(c) for c in command]
+    if len(command) > 1 and command[1].endswith("seed-data-grow.py"):
+        command = [command[0], "-c", program, *command[1:]]
+    return original(command, *a, **k)
+program = sys.orig_argv[sys.orig_argv.index("-c") + 1]
+start(sys.argv[1], sys.argv[2:], nested)
+"""
+
+
+def make_seed(scripts: Path, arguments: list[str]) -> None:
+    """UniXNU's make-data-seed.py and the seed-data-grow.py it starts. Both want at least 3 GiB, for a volume on the storage of the device."""
+    subprocess.run([sys.executable, "-c", SMALLER, str(scripts / "make-data-seed.py"), *arguments], check=True)
+
+
 def build(archive: Path, output: Path, gib: int, unixnu: Path, volume: str) -> int:
     if sys.platform != "darwin":
         raise SystemExit("ERROR: APFS can only be written on a Mac")
@@ -173,8 +200,7 @@ def build(archive: Path, output: Path, gib: int, unixnu: Path, volume: str) -> i
         work = Path(td)
         entries = unpack(archive, work / "os")
         first, second = work / "first.dbr", work / "second.dbr"
-        subprocess.run([sys.executable, str(unixnu / "scripts/make-data-seed.py"), str(work / "os"), str(first),
-                        "--gib", str(gib), f"--build={BUILD}", "--skip-setup"], check=True)
+        make_seed(unixnu / "scripts", [str(work / "os"), str(first), "--gib", str(gib), f"--build={BUILD}", "--skip-setup"])
         # Its default build is an iPadOS 17 one, so the number is always given.
         subprocess.run([sys.executable, str(unixnu / "scripts/seed-data-skip-setup.py"), str(first), str(second),
                         "--no-auto-dim", f"--build={BUILD}"], check=True)
@@ -206,11 +232,14 @@ def main() -> int:
     b = sub.add_parser("build", help="make the packed Data volume")
     b.add_argument("archive", type=Path)
     b.add_argument("output", type=Path)
-    b.add_argument("--gib", type=int, default=DEFAULT_GIB)
+    b.add_argument("--gib", type=int, default=MEMORY_GIB)
+    b.add_argument("--persistent", action="store_true", help="for data-persist=2: may be larger than %d GiB" % MEMORY_GIB)
     b.add_argument("--unixnu", type=Path, default=UNIXNU)
     args = ap.parse_args()
     if args.step == "extract":
         return extract(args.image, args.archive)
+    if not 1 <= args.gib or (args.gib > MEMORY_GIB and not args.persistent):
+        raise SystemExit(f"ERROR: a Data disk in memory (data-persist=0) has at most {MEMORY_GIB} GiB, RamBlock refuses to write to a larger one")
     return build(args.archive.resolve(), args.output.resolve(), args.gib, args.unixnu.resolve(), compiled_volume_uuid())
 
 

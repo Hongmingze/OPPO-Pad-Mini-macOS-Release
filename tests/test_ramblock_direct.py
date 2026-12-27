@@ -23,11 +23,11 @@ def _require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def patched_source() -> str:
+def patched_source(ipados: bool = False) -> str:
     """NativeRamBlock.cpp as it is compiled: the replacements of the build script, run on their own."""
     script = (ROOT / "board/opd2515/scripts/build-opd2515-drivers.py").read_text(encoding="utf-8")
     begin, end = script.index("ram_block_patches = ["), script.index("ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'")
-    names = {"ram_block_orig": (RAMBLOCK / "NativeRamBlock.cpp").read_text(encoding="utf-8"), "require": _require}
+    names = {"ram_block_orig": (RAMBLOCK / "NativeRamBlock.cpp").read_text(encoding="utf-8"), "require": _require, "IPADOS": ipados}
     exec(compile(script[begin:end], "build-opd2515-drivers.py", "exec"), names)
     return names["ram_block_patched"]
 
@@ -39,6 +39,16 @@ def cut(text: str, begin: str, end: str) -> str:
 
 
 class RamBlockDirectTests(unittest.TestCase):
+    def test_only_ipados_names_the_seed_by_its_pages(self) -> None:
+        """Hashing 2 GiB of zeros held IOKit up until the display gave up waiting. macOS keeps the name that its UFS stores were made with."""
+        if not (RAMBLOCK / "NativeRamBlock.cpp").is_file():
+            self.skipTest("work/UniXNU/drivers/RamBlock not checked out")
+        macos, ipados = patched_source(), patched_source(True)
+        whole = "SHA256_Update(&context,sparse.pages[i]?sparse.pages[i]:zero,4096);"
+        self.assertEqual((macos.count(whole), ipados.count(whole)), (1, 0))
+        self.assertIn("if(sparse.pages[i]){SHA256_Update(&context,&i,sizeof(i));", ipados)
+        self.assertEqual(len(set(macos.splitlines()) - set(ipados.splitlines())), 2, "the loop and its page of zeros, nothing else")
+
     def test_against_a_plain_disk(self) -> None:
         if not (RAMBLOCK / "DirectDisk.h").is_file():
             self.skipTest("work/UniXNU/drivers/RamBlock not checked out")

@@ -3211,6 +3211,14 @@ ram_block_patched = ram_block_patched.replace(method_at, 'void NativeRamBlock::r
                      '    const bool out = buffer->getDirection() == kIODirectionOut;\n'
                      '    const bool mixed = job.mixed;\n' + job_body + '}\n\n' + method_at)
 assert 'IOMallocZero(4096)' not in ram_block_patched, 'Unpatched IOMallocZero(4096) remains in NativeRamBlock.cpp'
+if IPADOS:
+    # The name of the seed is a digest of the whole disk, 2 GiB of zeros with a few pages in between, and IOKit waits for it: seconds, while the
+    # display gives IOSurface a limited time. The pages that are there name it as well; only a UFS store (data-persist=2) ever compares it.
+    old = '    for(uint64_t i=0;i<logical/4096;++i)SHA256_Update(&context,sparse.pages[i]?sparse.pages[i]:zero,4096);\n'
+    require(ram_block_patched.count(old) == 1, 'NativeRamBlock seed digest anchor changed')
+    ram_block_patched = ram_block_patched.replace('    static const uint8_t zero[4096]={};\n' + old,
+        '    for(uint64_t i=0;i<logical/4096;++i)if(sparse.pages[i]){SHA256_Update(&context,&i,sizeof(i));SHA256_Update(&context,sparse.pages[i],4096);}\n')
+    require(old not in ram_block_patched, 'NativeRamBlock seed digest anchor changed')
 ram_block_src = STOR_OUT / 'NativeRamBlock.cpp'
 write_if_changed(ram_block_src, ram_block_patched)
 compile_cpp(ram_block_src, STOR_OUT / 'NativeRamBlock.o',

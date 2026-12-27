@@ -1676,6 +1676,11 @@ def gate_c_host_unit_test(
             "board/opd2515/scripts/prelink-24A446.py", "board/opd2515/scripts/prelink-24A446-symbols.json",
             "scripts/build_shngroot.py", "scripts/build_ipados.sh", "scripts/build_ipados_data_seed.py",
         ]),
+        ("test_ipados_qemu", "tests/test_ipados_qemu.py", [
+            "scripts/ipados_qemu.py", "scripts/ipados_mvp_gate.py", "board/opd2515/board.toml", "board/opd2515/patches/xnu/series-ipados",
+            *(f"board/opd2515/package/Opd2515{name}.cpp" for name in (
+                "Buttons", "DispCold", "DpuProbe", "HwSurvey", "Lpm", "PmicIrq", "Rtc", "TouchProbe", "UfsPark", "Usb", "RootWindows")),
+        ]),
         ("test_ipados_mvp_gate", "tests/test_ipados_mvp_gate.py", [
             "scripts/ipados_mvp_gate.py", "scripts/verify_and_boot_ipados_mvp.sh", "scripts/build_shngroot.py",
         ]),

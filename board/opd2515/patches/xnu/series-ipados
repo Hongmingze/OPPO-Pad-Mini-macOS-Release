@@ -12,7 +12,6 @@ os:../macos-27.3-26C5035r/patches/xnu-12377/platform-error-name-address.patch
 os:../macos-27.3-26C5035r/patches/xnu-12377/contig-search-report.patch
 os:../macos-27.3-26C5035r/patches/xnu-12377/kmem-alloc-failure-report.patch
 os:../macos-27.3-26C5035r/patches/xnu-12377/macos-vmm-present-proc-filter.patch
-#
 # The board's own patches. Left out, because they are about macOS or about a part that is off in the first stages:
 #   0012, 0015  Wi-Fi, AWDL              0040, 0042, 0043  privacy, CPU frequency and version answers for macOS programs
 #   0022, 0023  system and bind mounts   0044        bitmap for the fixups of signed macOS programs (iPadOS has none)
@@ -74,3 +73,6 @@ ipados/early-panic-backtrace.patch
 ipados/darwin26-launch-constraint-kpi.patch
 ipados/owner-compat-inject.patch
 ipados/ios-auth-compat-addon-mount.patch
+#
+# Signatures with 16 KiB pages (all of iPadOS) are checked when a page is first used (cs-lazy=1), as on macOS; the reason is in the patch.
+ipados/cs-lazy.patch

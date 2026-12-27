@@ -1,0 +1,335 @@
+# For the QEMU test of the iPadOS image only (scripts/ipados_qemu.py adds it after series-ipados; no image for the tablet has it).
+# With the boot argument qemu=1 the console goes to the PL011 of QEMU's virt machine and takes command lines from there, and LUN 0 is a
+# virtio-mmio disk that can only be read. The partition table, the root windows and what is above them run as on the tablet.
+diff --git a/bsd/dev/sm8845_usbcon.c b/bsd/dev/sm8845_usbcon.c
+--- a/bsd/dev/sm8845_usbcon.c
++++ b/bsd/dev/sm8845_usbcon.c
+@@ -27,6 +27,7 @@
+ #include <vm/vm_kern_xnu.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
++#include <sys/msgbuf.h>
+ #include <sys/sysctl.h>
+ #include <sys/systm.h>
+ #include <stdarg.h>
+@@ -305,7 +306,34 @@
+ 	}
+ 	ml_set_interrupts_enabled(istate);
+ }
++
++/* ---- QEMU virt: the PL011 at 0x09000000 in place of USB. Everything that goes into the ring goes out there at once, a panic too. ---- */
++#define QEMU_UART_PA    0x09000000ULL
++#define QEMU_UART_FR    0x18u           /* bit 4: nothing received, bit 5: no room to send */
++static volatile vm_offset_t qemu_uart;
++static volatile uint32_t qemu_follow;   /* 1: the kernel log goes out from its own buffer, so what comes from the console does not */
+ 
++static inline uint32_t
++qemu_uart_rd(uint32_t off)
++{
++	uint32_t v;
++	__asm__ volatile ("ldr %w0, [%1]" : "=r" (v) : "r" (qemu_uart + off) : "memory");
++	return v;
++}
++
++static void
++qemu_uart_put(const char *buf, uint32_t len)
++{
++	if (qemu_uart == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < len; i++) {
++		for (uint32_t spin = 0; (qemu_uart_rd(QEMU_UART_FR) & (1u << 5)) != 0 && spin < 100000u; spin++) {
++		}
++		__asm__ volatile ("str %w0, [%1]" : : "r" ((uint32_t)(uint8_t)buf[i]), "r" (qemu_uart) : "memory");
++	}
++}
++
+ void sm8845_usbcon_write_atomic(const char *buf, uint32_t len);
+ void
+ sm8845_usbcon_write_atomic(const char *buf, uint32_t len)
+@@ -315,6 +343,7 @@
+ 	}
+ 	boolean_t istate;
+ 	bool locked = ring_lock_acquire(&istate);
++	qemu_uart_put(buf, len);
+ 	char *r = os_atomic_load(&run_ring, acquire);
+ 	if (r != NULL) {
+ 		uint32_t h = os_atomic_load(&run_head, relaxed);
+@@ -337,6 +366,9 @@
+ void
+ sm8845_usbcon_tap_char(char c)
+ {
++	if (qemu_follow != 0) {
++		return;
++	}
+ 	sm8845_usbcon_write_atomic(&c, 1u);
+ }
+ 
+@@ -2273,14 +2305,96 @@
+ 		delay_for_interval(ms, NSEC_PER_MSEC);
+ 	}
+ 	thread_terminate(current_thread());
++}
++
++/* iPadOS switches the console off early; its log is only in the message buffer. */
++static void
++qemu_log_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	static char part[1024];
++	int at = msgbufp->msg_bufx;
++	qemu_follow = 1;
++	while (qemu_follow != 0) {
++		uint32_t n = 0;
++		while (at != msgbufp->msg_bufx && n < sizeof(part)) {
++			const char c = msgbufp->msg_bufc[at];
++			at = at + 1 < msgbufp->msg_size ? at + 1 : 0;
++			if (c != '\0') {
++				part[n++] = c;
++			}
++		}
++		if (n != 0) {
++			sm8845_usbcon_write_atomic(part, n);
++		} else {
++			delay_for_interval(20, NSEC_PER_MSEC);
++		}
++	}
+ }
+ 
++/* A line from the serial port goes to the same commands as a line from USB on the tablet. */
++static void
++qemu_uart_thread(__unused void *arg, __unused wait_result_t wr_)
++{
++	char line[128];
++	uint32_t n = 0;
++	for (;;) {
++		while ((qemu_uart_rd(QEMU_UART_FR) & (1u << 4)) == 0) {
++			const char c = (char)(qemu_uart_rd(0) & 0xffu);
++			if (c != '\r' && c != '\n') {
++				if (n + 1u < sizeof(line)) {
++					line[n++] = c;
++				}
++				continue;
++			}
++			line[n] = '\0';
++			if (n != 0) {
++				int handled = 0;
++				for (uint32_t i = 0; i < MAX_CMD_HOOKS && handled == 0; i++) {
++					sm8845_usbcon_cmd_fn fn = cmd_hooks[i];
++					handled = fn != NULL && fn(line) != 0;
++				}
++				note("\r\n[qemu] %s: %s\r\n", handled ? "done" : "unknown command", line);
++			}
++			n = 0;
++		}
++		delay_for_interval(20, NSEC_PER_MSEC);
++	}
++}
++
++static void
++qemu_uart_init(void)
++{
++	thread_t th = NULL;
++	uint32_t want = 0;
++	if (!PE_parse_boot_argn("qemu", &want, sizeof(want)) || want == 0 || qemu_uart != 0) {
++		return;
++	}
++	const uint32_t end = os_atomic_load(&early_head, acquire);
++	const uint32_t count = end > EARLY_RING_BYTES ? EARLY_RING_BYTES : end;
++	const vm_offset_t va = ml_io_map_unmappable((vm_offset_t)QEMU_UART_PA, 0x1000, VM_WIMG_IO);
++	if (va == 0) {
++		return;
++	}
++	qemu_uart = va;
++	for (uint32_t i = 0; i < count; i++) {          /* what was logged before the port could be mapped */
++		qemu_uart_put(&early_ring[(end - count + i) & (EARLY_RING_BYTES - 1)], 1u);
++	}
++	if (kernel_thread_start(qemu_uart_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	if (kernel_thread_start(qemu_log_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
+ void
+ sm8845_usbcon_init(void)
+ {
+ 	vm_offset_t r = 0;
+ 	thread_t thread = NULL;
+ 
++	qemu_uart_init();
++
+ 	/* Always wire native macOS Shutdown/Restart (PE_halt_restart) even if usbcon=0. */
+ 	if (PE_halt_restart == NULL) {
+ 		PE_halt_restart = sm8845_pe_halt_restart;
+@@ -2452,6 +2566,7 @@
+ 		return;
+ 	}
+ 	disableConsoleOutput = 0;
++	qemu_follow = 0;
+ 	if (fmt && args) {
+ 		va_list ap;
+ 		va_copy(ap, *args);
+diff --git a/bsd/dev/sm8845_ufs.c b/bsd/dev/sm8845_ufs.c
+--- a/bsd/dev/sm8845_ufs.c
++++ b/bsd/dev/sm8845_ufs.c
+@@ -1497,11 +1497,127 @@
+ 	    g_own_pa, g_qd, g_slots[0].ucd_pa, BUF_SIZE >> 10,
+ 	    rd32(g_hc + REG_UTRLRSR), rd32(g_hc + REG_HCS));
+ 	return (rd32(g_hc + REG_UTRLRSR) & 1u) != 0u && (rd32(g_hc + REG_HCS) & HCS_UTRLRDY) != 0u;
++}
++
++/*
++ * QEMU virt: LUN 0 is a virtio-mmio disk (OASIS VirtIO 1.2, 4.2 and 5.2), read only, one request at a time, polled. Only what is below the
++ * commands of the UFS controller is replaced: the partition table, the windows and everything above read through the same functions.
++ */
++#define QEMU_VIRTIO_PA          0x0a000000ULL
++#define QEMU_VIRTIO_STRIDE      0x200u
++#define QEMU_VIRTIO_SLOTS       32u
++#define QEMU_VQ_SIZE            64u
++#define QEMU_VQ_PAGES           48u             /* 4 KB blocks in one request; a buffer that is not aligned needs one part more */
++struct qemu_vq_desc { uint64_t addr; uint32_t len; uint16_t flags, next; };
++static vm_offset_t g_vd;                        /* registers, 0: there is no such disk */
++static vm_offset_t g_vq;                        /* one page: descriptors, +1024 available, +2048 used, +3072 header, +3088 status */
++static uint16_t g_vq_seen;
++static LCK_MTX_DECLARE(g_vq_mtx, &ufs_grp);
++extern uint64_t kvtophys(vm_offset_t va);
++
++static const char *
++qemu_disk_send(uint64_t lba, uint32_t blocks, uint8_t *dst, const uint64_t *pages)
++{
++	volatile struct qemu_vq_desc *d = (volatile struct qemu_vq_desc *)g_vq;
++	volatile uint16_t *avail = (volatile uint16_t *)(g_vq + 1024);
++	volatile uint16_t *used = (volatile uint16_t *)(g_vq + 2048);
++	volatile uint64_t *head = (volatile uint64_t *)(g_vq + 3072);
++	volatile uint8_t *status = (volatile uint8_t *)(g_vq + 3088);
++	const uint64_t pa = kvtophys(g_vq);
++	uint32_t n = 1u, left = blocks * BLOCK_SIZE, page = 0u;
++
++	head[0] = 0;                            /* VIRTIO_BLK_T_IN */
++	head[1] = lba * (BLOCK_SIZE / 512u);
++	*status = 0xffu;
++	d[0].addr = pa + 3072; d[0].len = 16; d[0].flags = 1; d[0].next = 1;
++	while (left != 0u) {
++		uint32_t part = BLOCK_SIZE;
++		uint64_t at;
++		if (pages != NULL) {
++			at = pages[page++];
++		} else {
++			part -= (uint32_t)((uintptr_t)dst & (BLOCK_SIZE - 1u));
++			at = kvtophys((vm_offset_t)dst);
++			dst += part > left ? left : part;
++		}
++		if (part > left) part = left;
++		if (at == 0 || n > QEMU_VQ_PAGES + 1u) return "buffer without memory behind it";
++		d[n].addr = at; d[n].len = part; d[n].flags = 1 | 2; d[n].next = (uint16_t)(n + 1u);
++		left -= part;
++		++n;
++	}
++	d[n].addr = pa + 3088; d[n].len = 1; d[n].flags = 2; d[n].next = 0;
++	avail[2u + avail[1] % QEMU_VQ_SIZE] = 0;
++	__asm__ volatile ("dmb osh" ::: "memory");
++	avail[1] = (uint16_t)(avail[1] + 1u);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	wr32(g_vd + 0x50, 0);
++	const uint64_t deadline = now_us() + 60000000ULL;
++	for (uint32_t i = 0u; used[1] == g_vq_seen; ++i) {
++		if (i < 20000u) {                       /* an answer comes after some 10 us; a sleep costs a millisecond */
++			__asm__ volatile ("yield");
++		} else {
++			delay_for_interval(100, NSEC_PER_USEC);
++		}
++		if (now_us() > deadline) return "no answer";
++	}
++	__asm__ volatile ("dmb osh" ::: "memory");
++	g_vq_seen = (uint16_t)(g_vq_seen + 1u);
++	return *status == 0u ? NULL : "error of the disk";
++}
++
++static const char *
++qemu_disk_read(uint64_t lba, uint32_t blocks, void *dst, const uint64_t *pages)
++{
++	const char *err = NULL;
++	lck_mtx_lock(&g_vq_mtx);
++	for (uint32_t off = 0u; off < blocks && err == NULL;) {
++		const uint32_t n = blocks - off > QEMU_VQ_PAGES ? QEMU_VQ_PAGES : blocks - off;
++		err = qemu_disk_send(lba + off, n, pages != NULL ? NULL : (uint8_t *)dst + (size_t)off * BLOCK_SIZE, pages != NULL ? pages + off : NULL);
++		off += n;
++	}
++	lck_mtx_unlock(&g_vq_mtx);
++	if (err != NULL) {
++		sm8845_usbcon_printf("[qemu] disk read %llu+%u: %s\r\n", lba, blocks, err);
++	}
++	return err;
++}
++
++/* The first virtio-mmio disk; its size in 4 KB blocks. */
++static uint64_t
++qemu_disk_open(void)
++{
++	const vm_offset_t all = ml_io_map_unmappable(QEMU_VIRTIO_PA, QEMU_VIRTIO_SLOTS * QEMU_VIRTIO_STRIDE, VM_WIMG_IO);
++	for (uint32_t i = 0u; all != 0 && i < QEMU_VIRTIO_SLOTS; ++i) {
++		const vm_offset_t r = all + i * QEMU_VIRTIO_STRIDE;
++		if (rd32(r) != 0x74726976u || rd32(r + 0x4) != 2u || rd32(r + 0x8) != 2u) continue;
++		if (kmem_alloc(kernel_map, &g_vq, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) return 0;
++		const uint64_t pa = kvtophys(g_vq);
++		wr32(r + 0x70, 0); wr32(r + 0x70, 1); wr32(r + 0x70, 3);
++		wr32(r + 0x24, 0); wr32(r + 0x20, 0); wr32(r + 0x24, 1); wr32(r + 0x20, 1);     /* VIRTIO_F_VERSION_1 and nothing else */
++		wr32(r + 0x70, 11);
++		wr32(r + 0x30, 0);
++		if ((rd32(r + 0x70) & 8u) == 0u || rd32(r + 0x34) < QEMU_VQ_SIZE) return 0;
++		wr32(r + 0x38, QEMU_VQ_SIZE);
++		wr32(r + 0x80, (uint32_t)pa);          wr32(r + 0x84, (uint32_t)(pa >> 32));
++		wr32(r + 0x90, (uint32_t)(pa + 1024)); wr32(r + 0x94, (uint32_t)(pa >> 32));
++		wr32(r + 0xa0, (uint32_t)(pa + 2048)); wr32(r + 0xa4, (uint32_t)(pa >> 32));
++		*(volatile uint16_t *)(g_vq + 1024) = 1;                                        /* no interrupts */
++		wr32(r + 0x44, 1);
++		wr32(r + 0x70, 15);
++		const uint64_t sectors = rd32(r + 0x100) | (uint64_t)rd32(r + 0x104) << 32;
++		g_vd = r;
++		return sectors / (BLOCK_SIZE / 512u);
++	}
++	return 0;
+ }
+ 
+ static const char *
+ read_blocks_lun_into(uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
++	if (g_vd != 0) {
++		return lun == 0u ? qemu_disk_read(lba, blocks, dst, NULL) : "no such lun";
++	}
+ 	uint8_t cdb[16];
+ 	uint8_t resp[64];
+ 	struct ufs_cmd c;
+@@ -1535,6 +1651,12 @@
+ static int
+ read_runs_lun0(const struct sm8845_ufs_run *runs, uint32_t count)
+ {
++	if (g_vd != 0) {
++		for (uint32_t i = 0u; i < count; ++i) {
++			if (qemu_disk_read(runs[i].lba, runs[i].blocks, runs[i].dst, runs[i].pages) != NULL) return -1;
++		}
++		return 0;
++	}
+ 	struct ufs_read_piece p[READ_PIPE_MAX];
+ 	uint32_t head = 0u, sent = 0u, run = 0u, off = 0u;
+ 	uint32_t depth = (uint32_t)opd_ufs_read_pipe;
+@@ -2090,6 +2212,18 @@
+ 	const char *err = NULL;
+ 	uint64_t lun0_blocks = 0;
+ 
++	uint32_t qemu = 0u;
++	if (PE_parse_boot_argn("qemu", &qemu, sizeof(qemu)) && qemu != 0u) {
++		const uint64_t blocks = qemu_disk_open();
++		sm8845_usbcon_printf("[qemu] virtio disk: %llu blocks\r\n", blocks);
++		if (blocks != 0u) {
++			dump_lun0_gpt(blocks);
++			g_lun0_blocks = blocks;
++			__atomic_store_n(&g_ready, 1u, __ATOMIC_RELEASE);
++		}
++		thread_terminate(current_thread());
++	}
++
+ 	delay_for_interval(50, NSEC_PER_MSEC);
+ 
+ 	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");

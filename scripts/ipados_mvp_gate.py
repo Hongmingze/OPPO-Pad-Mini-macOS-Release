@@ -31,6 +31,8 @@ ROOT_MANIFEST = "ebf57107c50274b8e05ce0c39a15901329e54e76d9ea351a4d637c3bd1639b0
 MARK = 16 << 20
 DATA_AT = 20 * GIB
 CONFIG = "EFI/UniXNU/unixnu.toml"          # in the FAT32 disk inside the image
+SEED = "EFI/UniXNU/Payloads/scratch-data.img"
+MEMORY_DATA = 2 * GIB                     # RamBlock does not write to a larger Data disk without the UFS store (data-persist=2)
 IMAGES = {2: ROOT / "out/opd2515-ipados27-stage2.img", 4: ROOT / "out/opd2515-ipados27-stage4.img"}
 
 
@@ -151,15 +153,19 @@ def fat32_file(disk: bytes, path: str) -> bytes | None:
     return content(found)[:length]
 
 
-def boot_arguments(image: bytes) -> list[str]:
+def payload_file(image: bytes, path: str) -> bytes | None:
     if image[:8] != b"ANDROID!":
         stop("not a boot image")
     kernel, _, ramdisk, _, _, _, _, page = struct.unpack_from("<8I", image, 8)
     at = page + (kernel + page - 1) // page * page if page else 0
     try:
-        config = fat32_file(image[at:at + ramdisk], CONFIG)
+        return fat32_file(image[at:at + ramdisk], path)
     except struct.error:
-        config = None
+        return None
+
+
+def boot_arguments(image: bytes) -> list[str]:
+    config = payload_file(image, CONFIG)
     lines = re.findall(rb'^args = "([ -!#-~]*)"$', config or b"", re.M)
     if len(lines) != 1:
         stop(f"not one of our boot images ({len(lines)} kernel command lines in {CONFIG})")
@@ -183,6 +189,9 @@ def check_image(stage: int, path: Path) -> str:
             stop(f"{path.name}: {key} is {values.get(key)}, expected {value}")
     if "data-reset" in values:
         stop(f"{path.name}: contains data-reset")
+    seed = payload_file(data, SEED) or b""
+    if seed[:8] != b"DBRDISK1" or not 0 < (size := struct.unpack_from("<Q", seed, 16)[0]) <= MEMORY_DATA:
+        stop(f"{path.name}: the Data disk is missing or larger than {MEMORY_DATA // GIB} GiB; in memory it could not be written")
     digest = hashlib.sha256(data).hexdigest()
     listed = path.with_name("opd2515-ipados27-SHA256SUMS.txt")
     sums = dict(reversed(line.split(None, 1)) for line in listed.read_text().splitlines() if line.strip()) if listed.is_file() else {}

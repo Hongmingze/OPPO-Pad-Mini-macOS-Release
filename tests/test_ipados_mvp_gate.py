@@ -75,9 +75,10 @@ def table(parts, total):
     return bytes(S) + head(1, total - 1, 2) + bytes(entries), bytes(entries) + head(total - 1, 1, total - 5)
 
 
-def image(args, path=("EFI", "UniXNU", "unixnu.toml"), before="args = \"what this file held before it was replaced\"\n"):
+def image(args, path=("EFI", "UniXNU", "unixnu.toml"), before="args = \"what this file held before it was replaced\"\n", seed=2 * GIB):
     """A boot image with a FAT32 disk as mtools leaves it: the text of the replaced file is still in a free cluster, the new one is in two pieces."""
     text = f'path = "x"\nargs = "{args}"\n'.encode()
+    data = struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, seed, 0)
 
     def entry(name, cluster, size, attr):
         raw = (name + "\0").encode("utf-16-le").ljust(-(-(2 * len(name) + 2) // 26) * 26, b"\xff")
@@ -86,9 +87,9 @@ def image(args, path=("EFI", "UniXNU", "unixnu.toml"), before="args = \"what thi
                         for i, r in reversed(list(enumerate(rows))))
         return long + b"SHORT~1    " + bytes([attr]) + bytes(8) + struct.pack("<HIHI", cluster >> 16, 0, cluster & 0xffff, size)
 
-    fat = [0x0FFFFFF8, 0x0FFFFFFF] + [0x0FFFFFFF] * 3 + [7, 0, 0x0FFFFFFF]
-    clusters = [entry(path[0], 3, 0, 0x10), entry(path[1], 4, 0, 0x10), b"\xe5" + bytes(31) + entry(path[2], 5, len(text), 0x20),
-                text[:512], before.encode(), text[512:] or b""]
+    fat = [0x0FFFFFF8, 0x0FFFFFFF] + [0x0FFFFFFF] * 3 + [7, 0, 0x0FFFFFFF, 0x0FFFFFFF, 0x0FFFFFFF]
+    clusters = [entry(path[0], 3, 0, 0x10), entry(path[1], 4, 0, 0x10), b"\xe5" + bytes(31) + entry(path[2], 5, len(text), 0x20) + entry("Payloads", 8, 0, 0x10),
+                text[:512], before.encode(), text[512:] or b"", entry("scratch-data.img", 9, len(data), 0x20), data]
     boot = bytearray(512)
     struct.pack_into("<HBHB", boot, 11, 512, 1, 1, 1)
     struct.pack_into("<I", boot, 36, 1)
@@ -143,10 +144,10 @@ class Tablet(unittest.TestCase):
         self.fake.update(size=total * S, at={n: a * S for n, a, _, _ in parts}, node={n: f"sda{i + 16}" for i, (n, *_) in enumerate(parts)},
                          sys={f"sda{i + 16}": {"start": a * 8, "size": (z - a + 1) * 8} for i, (_, a, z, _) in enumerate(parts)})
 
-    def write_images(self, two=ARGS.format(0), four=ARGS.format(1), listed=True):
+    def write_images(self, two=ARGS.format(0), four=ARGS.format(1), listed=True, seed=2 * GIB):
         lines = []
         for n, args in ((2, two), (4, four)):
-            gate.IMAGES[n].write_bytes(image(args))
+            gate.IMAGES[n].write_bytes(image(args, seed=seed))
             lines.append(f"{hashlib.sha256(gate.IMAGES[n].read_bytes()).hexdigest()}  {gate.IMAGES[n].name}")
         (self.dir / "opd2515-ipados27-SHA256SUMS.txt").write_text("\n".join(lines if listed else ["0" * 64 + "  x"]) + "\n")
 
@@ -255,6 +256,13 @@ class Tablet(unittest.TestCase):
         for bad in (image(good, path=("EFI", "UniXNU", "other.toml")), image(good)[:12000], b"ANDROID!" + bytes(100), image(good + '"\nargs = "x')):
             with self.assertRaises(SystemExit):
                 gate.boot_arguments(bad)
+
+    def test_data_disk_that_memory_cannot_hold_is_refused(self):
+        # QEMU showed it: with 18 GiB every write to Data failed and the Home Screen never came.
+        self.go("check")
+        for seed in (18 * GIB, 2 * GIB + 4096, 0):
+            self.write_images(seed=seed)
+            self.refused("Data disk is missing or larger than 2 GiB", "boot", "2")
 
     def test_a_failed_check_takes_the_permission_back(self):
         self.put_system()
