@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Touch path of the iPadOS build, compiled from the same headers as the kernel driver: ten contacts per
-// report, no left/right guard band by default, and which contacts count as coming from the bezel.
+// report, no left/right guard band by default, which contacts count as coming from the bezel, and that the
+// touch screen does not name a display.
 #define OPD2515_IPADOS 1
 
+#include "Opd2515DigitizerIdentity.h"
 #include "Opd2515EdgeTip.h"
 #include "Opd2515TouchHbp.h"
 #include "Opd2515TouchProto.h"
@@ -72,11 +74,23 @@ static void testEdgeIsDecidedOnLanding() {
     printf("  [PASS] edge is decided on landing\n");
 }
 
+// backboardd (24A446) files a digitizer with a "displayUUID" under an external display, and no touch arrives.
+static void testTouchScreenNamesNoDisplay() {
+    using opd2515_digitizer::identityOk;
+    const char *own = "88084CF6-9DE0-5A93-8D3E-2D5CEB658E6A";
+    static_assert(!opd2515_digitizer::kNamesDisplay, "the built-in display of iPadOS has no UUID");
+    assert(identityOk(0x0d, 0x04, 0x04, nullptr, own));
+    assert(!identityOk(0x0d, 0x04, 0x04, own, own));
+    assert(!identityOk(0x01, 0x04, 0x04, nullptr, own) && !identityOk(0x0d, 0x02, 0x04, nullptr, own));
+    printf("  [PASS] the touch screen names no display\n");
+}
+
 int main() {
     printf("ipados_touch_host_test\n");
     testTenContactsKeepTheirSlots();
     testEdgeBands();
     testEdgeIsDecidedOnLanding();
-    printf("ipados_touch_host_test: 3 suites PASS\n");
+    testTouchScreenNamesNoDisplay();
+    printf("ipados_touch_host_test: 4 suites PASS\n");
     return 0;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """The iPadOS image of the tablet in QEMU's virt machine. scripts/build_ipados_qemu.sh uses "device" and "esp" on the Mac; "disk", "run", "say",
-"shot" and "stop" work on the Linux machine that has the system image, with this file alone.
+"shot", "savevm", "loadvm" and "stop" work on the Linux machine that has the system image, with this file alone.
 
 The kernel, its patches, the prelink, the display, key store, AES, storage and touch drivers, the trust cache and the Data seed are the ones of
 stage 4. Different is what the machine does not have: "device" copies board/opd2515, takes the memory mapped registers of the SoC away from its
@@ -28,8 +28,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / "board/opd2515"
 OS = "ipados-27.0.1-24A446"
 PARTITION = "unixnu_ipados"
-# Stage 4 and these. No USB, buttons or UFS interrupt; the console and the disk are the ones of the patch.
-ARGUMENTS = {"usbcon": "0", "buttons": "0", "ufs-irq": "0", "qemu": "1"}
+# Stage 4 and these. No USB, buttons or UFS interrupt; the console and the disk are the ones of the patch. The kernel gives up on a ticket lock
+# after 0.16 s, but the threads that emulate the CPUs stand still for longer now and then: 40 s instead.
+ARGUMENTS = {"usbcon": "0", "buttons": "0", "ufs-irq": "0", "qemu": "1", "ml-timeout-global-scale": "256"}
 # Sources that map registers of the SoC at fixed addresses, and how often. They get nothing and report the part as absent.
 REGISTERS = {"Opd2515Buttons": 1, "Opd2515DispCold": 2, "Opd2515DpuProbe": 1, "Opd2515HwSurvey": 1, "Opd2515Lpm": 1, "Opd2515PmicIrq": 1,
              "Opd2515Rtc": 1, "Opd2515TouchProbe": 1, "Opd2515UfsPark": 1, "Opd2515Usb": 1}
@@ -170,10 +171,10 @@ def disk_up(image: Path, folder: Path, name: str) -> Path:
     return path
 
 
-def qmp(folder: Path, *commands: dict) -> list:
+def qmp(folder: Path, *commands: dict, seconds: int = 60) -> list:
     answers = []
     with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(30)
+        s.settimeout(seconds)
         s.connect(str(folder / "qmp.sock"))
         f = s.makefile("rw")
         f.readline()
@@ -188,10 +189,20 @@ def qmp(folder: Path, *commands: dict) -> list:
 
 def shot(folder: Path, name: str) -> Path:
     path = (folder / f"{name}.png").resolve()
-    answer = qmp(folder, {"execute": "screendump", "arguments": {"filename": str(path), "format": "png"}})[0]
+    # The machine and its clock stand still meanwhile, so that writing the picture costs the guest no time.
+    _, answer, _ = qmp(folder, {"execute": "stop"}, {"execute": "screendump", "arguments": {"filename": str(path), "format": "png"}}, {"execute": "cont"})
     if "error" in answer:
         raise SystemExit(f"screendump: {answer['error']['desc']}")
     return path
+
+
+def snapshot(folder: Path, verb: str, name: str) -> None:
+    """savevm, loadvm or delvm: the whole machine in FOLDER/../state.qcow2, some GiB. A start until the lock screen takes half an hour here."""
+    start = time.time()
+    answer = qmp(folder, {"execute": "human-monitor-command", "arguments": {"command-line": f"{verb} {name}"}}, {"execute": "cont"}, seconds=900)[0]
+    if answer.get("return") or "error" in answer:
+        raise SystemExit(f"{verb}: {answer}")
+    print(f"{verb} {name}: {time.time() - start:.0f} s")
 
 
 def say(folder: Path, line: str) -> None:
@@ -209,13 +220,18 @@ def run(args) -> int:
     disk = disk_up(args.system, folder, args.name)
     for old in ("serial.log", "serial.sock", "qmp.sock", "qemu.log"):
         (folder / old).unlink(missing_ok=True)
+    state = folder.parent / "state.qcow2"
+    if not state.exists():
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", state, "1M"], check=True)
     command = ["qemu-system-aarch64", "-name", args.name, "-M", "virt,gic-version=3", "-cpu", args.cpu, "-accel", "tcg,thread=multi,tb-size=2048",
                "-smp", "8", "-m", "12G", "-nodefaults", "-display", "none", "-device", "ramfb", "-fw_cfg", f"name=opt/opd2515/size,string={args.screen}",
                "-bios", args.firmware, "-global", "virtio-mmio.force-legacy=false",
                "-drive", f"if=none,id=esp,format=raw,readonly=on,file={args.esp}", "-device", "virtio-blk-pci,drive=esp,bootindex=0",
                "-drive", f"if=none,id=system,format=raw,readonly=on,cache=unsafe,file={disk}", "-device", "virtio-blk-device,drive=system",
+               "-drive", f"if=none,id=state,format=qcow2,cache=unsafe,file={state}",
                "-chardev", f"socket,id=serial,path={folder}/serial.sock,server=on,wait=off,logfile={folder}/serial.log", "-serial", "chardev:serial",
-               "-qmp", f"unix:{folder}/qmp.sock,server=on,wait=off", "-no-reboot", *args.more]
+               "-qmp", f"unix:{folder}/qmp.sock,server=on,wait=off", "-no-reboot",
+               *(["-loadvm", args.load] if args.load else []), *args.more]
     (folder / "command.txt").write_text(" ".join(command) + "\n")
     start = time.time()
     with open(folder / "qemu.log", "w") as log:
@@ -223,8 +239,12 @@ def run(args) -> int:
     print(time.strftime("%H:%M:%S"), "started, pid", machine.pid, flush=True)
     size, quiet, number = 0, 0, 0
     try:
-        while machine.poll() is None and time.time() - start < args.seconds:
-            time.sleep(args.every)
+        while (left := args.seconds - (time.time() - start)) > 0:
+            try:
+                machine.wait(min(args.every, left))
+                break
+            except subprocess.TimeoutExpired:
+                pass
             now = (folder / "serial.log").stat().st_size if (folder / "serial.log").exists() else 0
             quiet = quiet + 1 if now == size else 0
             size, number = now, number + 1
@@ -264,11 +284,16 @@ def main() -> int:
     c.add_argument("--cpu", default="neoverse-n2,pauth-impdef=on,cntfrq=19200000,sve=off")
     c.add_argument("--firmware", default="/usr/share/qemu-efi-aarch64/QEMU_EFI.fd")
     c.add_argument("--seconds", type=int, default=2700)
-    c.add_argument("--every", type=int, default=20)
+    c.add_argument("--every", type=int, default=120, help="seconds between two pictures")
+    c.add_argument("--load", help="go on from this snapshot")
     c.add_argument("more", nargs="*", help="after --: more arguments for QEMU")
     c = sub.add_parser("say", help="a line for the serial console of a running machine")
     c.add_argument("folder", type=Path)
     c.add_argument("line")
+    for name in ("savevm", "loadvm", "delvm"):
+        c = sub.add_parser(name, help="snapshot of a running machine")
+        c.add_argument("folder", type=Path)
+        c.add_argument("name")
     c = sub.add_parser("stop")
     c.add_argument("folder", type=Path)
     c = sub.add_parser("shot")
@@ -283,6 +308,8 @@ def main() -> int:
         return run(args)
     elif args.step == "stop":
         qmp(args.folder, {"execute": "quit"})
+    elif args.step in ("savevm", "loadvm", "delvm"):
+        snapshot(args.folder, args.step, args.name)
     elif args.step == "say":
         say(args.folder, args.line)
     else:

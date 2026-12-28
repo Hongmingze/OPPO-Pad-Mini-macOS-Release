@@ -3,7 +3,7 @@
 // Absolute Pointer, and Virtual HID Keyboard + Consumer Control.
 //
 // - Touch instance (kDevTouch): 5-contact Digitizer / Touch Screen (UsagePage 0x0d, Usage 0x04)
-//   paired with GopFramebuffer's IOMFBUUID via "displayUUID".
+//   paired with GopFramebuffer's IOMFBUUID via "displayUUID" (macOS only, Opd2515DigitizerIdentity.h).
 // - Mouse instance (kDevMouse, default active touch mode=mouse): Generic Desktop Absolute Pointer
 //   (UsagePage 0x01, Usage 0x02, Abs X 0..1679, Y 0..2519) for cursor + click + drag.
 // - Keyboard instance (kDevKeyboard, Stage 5C): Standard USB HID Boot Keyboard (UsagePage 0x01,
@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "Opd2515DigitizerIdentity.h"
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
 #include "Opd2515KbdProto.h"
@@ -358,27 +359,31 @@ bool hasExpectedDisplayProps(IORegistryEntry *driver, uint32_t expectedUsage = 0
     OSNumber *page = OSDynamicCast(OSNumber, pageObj);
     OSNumber *usage = OSDynamicCast(OSNumber, usageObj);
     OSString *uuid = OSDynamicCast(OSString, uuidObj);
-    bool ok = page && usage && uuid &&
-              page->unsigned32BitValue() == 0x0du &&
-              usage->unsigned32BitValue() == expectedUsage &&
-              strcmp(uuid->getCStringNoCopy(), gDisplayUuid) == 0;
+    bool ok = page && usage &&
+              opd2515_digitizer::identityOk(page->unsigned32BitValue(), usage->unsigned32BitValue(), expectedUsage,
+                                            uuid ? uuid->getCStringNoCopy() : nullptr, gDisplayUuid);
     OSSafeReleaseNULL(uuidObj);
     OSSafeReleaseNULL(usageObj);
     OSSafeReleaseNULL(pageObj);
     return ok;
 }
 
+void setDisplayUuid(IORegistryEntry *entry) {
+    if (opd2515_digitizer::kNamesDisplay) entry->setProperty("displayUUID", gDisplayUuid);
+    else entry->removeProperty("displayUUID");
+}
+
 void propagateDisplayProps(IORegistryEntry *driver, uint32_t expectedUsage = 0x04u) {
     if (!driver) return;
     driver->setProperty("Built-In", kOSBooleanTrue);
     driver->setProperty("DisplayIntegrated", kOSBooleanTrue);
-    driver->setProperty("displayUUID", gDisplayUuid);
+    setDisplayUuid(driver);
     driver->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
     driver->setProperty("PrimaryUsage", static_cast<unsigned long long>(expectedUsage), 32);
     if (IORegistryEntry *iface = driver->getParentEntry(gIOServicePlane)) {
         iface->setProperty("Built-In", kOSBooleanTrue);
         iface->setProperty("DisplayIntegrated", kOSBooleanTrue);
-        iface->setProperty("displayUUID", gDisplayUuid);
+        setDisplayUuid(iface);
         iface->setProperty("PrimaryUsagePage", static_cast<unsigned long long>(0x0d), 32);
         iface->setProperty("PrimaryUsage", static_cast<unsigned long long>(expectedUsage), 32);
     }
@@ -858,7 +863,7 @@ public:
             setProperty("Built-In", kOSBooleanTrue);
             setProperty("DisplayIntegrated", kOSBooleanTrue);
             setProperty("DigitizerCollectionDispatch", kOSBooleanTrue);
-            setProperty("displayUUID", gDisplayUuid);
+            setDisplayUuid(this);
         } else if (kind == kDevTrackpad) {
             // Expose standard PreferencePanesSupport bit-19 (0x80000) matching tags so native
             // macOS System Settings -> Trackpad unlocks cleanly without faking AppleMultitouchDevice.

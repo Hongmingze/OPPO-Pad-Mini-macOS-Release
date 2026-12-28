@@ -2,6 +2,7 @@
 // Real-source Mac host ASan+UBSan unit test for OPD2515 Touch HID protocol (T2)
 // and multi-finger gesture + virtual relative trackpad state machine (T3) -> Gate C.
 
+#include "Opd2515DigitizerIdentity.h"
 #include "Opd2515TouchProto.h"
 #include "Opd2515TouchGesture.h"
 
@@ -1688,7 +1689,20 @@ static void testVirtualTrackpadTapPolicyPreventsMacosClickingLockout() {
     }
 }
 
+// WindowServer looks the display up by the digitizer's "displayUUID" and leaves out a digitizer without one.
+static void testTouchScreenNamesItsDisplay() {
+    using opd2515_digitizer::identityOk;
+    const char *own = "88084CF6-9DE0-5A93-8D3E-2D5CEB658E6A";
+    static_assert(opd2515_digitizer::kNamesDisplay, "macOS pairs by UUID");
+    assert(identityOk(0x0d, 0x04, 0x04, own, own) && identityOk(0x0d, 0x02, 0x02, own, own));
+    assert(!identityOk(0x0d, 0x04, 0x04, nullptr, own));
+    assert(!identityOk(0x0d, 0x04, 0x04, "37D8832A-2D66-02CA-B9F7-8F30A301B230", own));
+    assert(!identityOk(0x01, 0x04, 0x04, own, own) && !identityOk(0x0d, 0x02, 0x04, own, own));
+    printf("  [PASS] the touch screen names its display\n");
+}
+
 int main() {
+    testTouchScreenNamesItsDisplay();
     testSingleTapPreservesLiftCoordinatesAndConfidence();
     testMultiTouchSlotPinningNoSwapOrStuckFinger();
     testClampingAndDescriptorLayout();
@@ -1710,6 +1724,6 @@ int main() {
     testGoodixHbpHeaderResetAndSpiPlan();
     testKernelGestureActionSeqNoStaleReplay();
     testVirtualTrackpadTapPolicyPreventsMacosClickingLockout();
-    printf("PASS: touch_host_test (21/21 suites: T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
+    printf("PASS: touch_host_test (22/22 suites: display name + T0-T4 + 1-Euro + palm + 0.998^ms + 4-way iPadOS + trackpad stabilizer + 4-way trajectories + GT9966 HBP header/reset/SPI plan + gesture action seq no-stale-replay + virtual trackpad tap policy 100%% GREEN)\n");
     return 0;
 }
